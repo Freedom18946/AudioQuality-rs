@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use csv::WriterBuilder;
 use serde::Serialize;
 use serde_json::json;
+use std::io::Write;
 use std::path::Path;
 
 use super::safe_io;
@@ -21,24 +22,16 @@ impl ReportGenerator {
         analyses: &[QualityAnalysis],
         output_path: P,
     ) -> Result<()> {
-        let mut buffer: Vec<u8> = Vec::new();
-        {
-            let mut writer = WriterBuilder::new()
-                .has_headers(true)
-                .from_writer(&mut buffer);
-
-            let mut sorted_analyses = analyses.to_vec();
-            sorted_analyses.sort_by(|a, b| b.quality_score.cmp(&a.quality_score));
-
-            for analysis in &sorted_analyses {
-                let csv_record = CsvRecord::from_analysis(analysis);
-                writer.serialize(&csv_record).context("写入CSV记录失败")?;
+        let sorted = sorted_analyses(analyses);
+        safe_io::atomic_write(output_path.as_ref(), self.safe_mode, |output| {
+            let mut writer = WriterBuilder::new().has_headers(true).from_writer(output);
+            for analysis in sorted {
+                writer
+                    .serialize(CsvRecord::from_analysis(analysis))
+                    .context("写入CSV记录失败")?;
             }
-
-            writer.flush().context("刷新CSV缓冲失败")?;
-        }
-
-        safe_io::atomic_write_bytes(output_path.as_ref(), &buffer, self.safe_mode)?;
+            writer.flush().context("刷新CSV缓冲失败")
+        })?;
         println!("✅ CSV报告已保存到: {}", output_path.as_ref().display());
         Ok(())
     }
@@ -48,14 +41,13 @@ impl ReportGenerator {
         analyses: &[QualityAnalysis],
         output_path: P,
     ) -> Result<()> {
-        let mut output = String::new();
-        for analysis in analyses {
-            let line = serde_json::to_string(analysis).context("序列化JSONL记录失败")?;
-            output.push_str(&line);
-            output.push('\n');
-        }
-
-        safe_io::atomic_write_string(output_path.as_ref(), &output, self.safe_mode)?;
+        safe_io::atomic_write(output_path.as_ref(), self.safe_mode, |writer| {
+            for analysis in analyses {
+                serde_json::to_writer(&mut *writer, analysis).context("序列化JSONL记录失败")?;
+                writer.write_all(b"\n")?;
+            }
+            Ok(())
+        })?;
         println!("✅ JSONL报告已保存到: {}", output_path.as_ref().display());
         Ok(())
     }
@@ -72,10 +64,17 @@ impl ReportGenerator {
                     "ruleId": format!("audioquality/{}", analysis.status),
                     "level": map_sarif_level(analysis.quality_score),
                     "message": { "text": format!("{} | 分数: {} | {}", analysis.status, analysis.quality_score, analysis.notes) },
+                    "properties": {
+                        "errorCodes": analysis.metrics.error_codes,
+                        "scanError": analysis.metrics.scan_error,
+                        "peakDeliveryExceeded": analysis.peak_findings.peak_delivery_exceeded,
+                        "truePeakRisk": analysis.peak_findings.true_peak_risk,
+                        "waveformClippingEvidence": analysis.peak_findings.waveform_clipping_evidence,
+                    },
                     "locations": [{
                         "physicalLocation": {
                             "artifactLocation": {
-                                "uri": analysis.file_path
+                                "uri": analysis.metrics.file_path
                             }
                         }
                     }],
@@ -116,9 +115,9 @@ impl ReportGenerator {
     }
 
     fn display_status_distribution(&self, analyses: &[QualityAnalysis]) {
-        use std::collections::HashMap;
+        use std::collections::BTreeMap;
 
-        let mut status_counts: HashMap<String, usize> = HashMap::new();
+        let mut status_counts: BTreeMap<String, usize> = BTreeMap::new();
         for analysis in analyses {
             let status_str = analysis.status.to_string();
             *status_counts.entry(status_str).or_insert(0) += 1;
@@ -132,14 +131,13 @@ impl ReportGenerator {
     }
 
     fn display_top_rankings(&self, analyses: &[QualityAnalysis], top_n: usize) {
-        let mut sorted_analyses = analyses.to_vec();
-        sorted_analyses.sort_by(|a, b| b.quality_score.cmp(&a.quality_score));
+        let sorted_analyses = sorted_analyses(analyses);
 
         let display_count = top_n.min(sorted_analyses.len());
         println!("\n🏆 质量排名前 {display_count} 的文件:");
 
         for (i, analysis) in sorted_analyses.iter().take(display_count).enumerate() {
-            let filename = Path::new(&analysis.file_path)
+            let filename = Path::new(&analysis.metrics.file_path)
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or("Unknown");
@@ -223,8 +221,24 @@ struct CsvRecord {
     duration_seconds: Option<f64>,
     #[serde(rename = "缓存命中")]
     cache_hit: bool,
+    #[serde(rename = "超交付真峰值阈值")]
+    peak_delivery_exceeded: bool,
+    #[serde(rename = "真峰值风险")]
+    true_peak_risk: bool,
+    #[serde(rename = "满幅平顶次数")]
+    full_scale_plateau_runs: Option<u64>,
+    #[serde(rename = "频谱断崖风险(Hz)")]
+    cutoff_risk_hz: Option<u32>,
+    #[serde(rename = "16kHz以上相对能量(dB)")]
+    relative_energy_above_16k_db: Option<f64>,
+    #[serde(rename = "18kHz以上相对能量(dB)")]
+    relative_energy_above_18k_db: Option<f64>,
+    #[serde(rename = "20kHz以上相对能量(dB)")]
+    relative_energy_above_20k_db: Option<f64>,
     #[serde(rename = "错误码")]
     error_codes: String,
+    #[serde(rename = "扫描错误")]
+    scan_error: Option<String>,
     #[serde(rename = "文件大小(字节)")]
     file_size_bytes: u64,
     #[serde(rename = "处理时间(毫秒)")]
@@ -233,12 +247,13 @@ struct CsvRecord {
 
 impl CsvRecord {
     fn from_analysis(analysis: &QualityAnalysis) -> Self {
+        let spectrum = analysis.metrics.spectrum.as_ref();
         Self {
             quality_score: analysis.quality_score,
             status: analysis.status.to_string(),
             profile: analysis.profile.clone(),
             confidence: analysis.confidence,
-            file_path: analysis.file_path.clone(),
+            file_path: analysis.metrics.file_path.clone(),
             notes: analysis.notes.clone(),
             lra: analysis.metrics.lra,
             peak_amplitude_db: analysis.metrics.peak_amplitude_db,
@@ -255,11 +270,30 @@ impl CsvRecord {
             container_format: analysis.metrics.container_format.clone(),
             duration_seconds: analysis.metrics.duration_seconds,
             cache_hit: analysis.metrics.cache_hit,
+            peak_delivery_exceeded: analysis.peak_findings.peak_delivery_exceeded,
+            true_peak_risk: analysis.peak_findings.true_peak_risk,
+            full_scale_plateau_runs: spectrum.map(|s| s.full_scale_plateau_runs),
+            cutoff_risk_hz: spectrum.and_then(|s| s.cutoff_risk_hz),
+            relative_energy_above_16k_db: spectrum.and_then(|s| s.relative_energy_above_16k_db),
+            relative_energy_above_18k_db: spectrum.and_then(|s| s.relative_energy_above_18k_db),
+            relative_energy_above_20k_db: spectrum.and_then(|s| s.relative_energy_above_20k_db),
             error_codes: analysis.metrics.error_codes.join("|"),
+            scan_error: analysis.metrics.scan_error.clone(),
             file_size_bytes: analysis.metrics.file_size_bytes,
             processing_time_ms: analysis.metrics.processing_time_ms,
         }
     }
+}
+
+fn sorted_analyses(analyses: &[QualityAnalysis]) -> Vec<&QualityAnalysis> {
+    let mut sorted: Vec<_> = analyses.iter().collect();
+    sorted.sort_by_key(|analysis| {
+        (
+            std::cmp::Reverse(analysis.quality_score),
+            &analysis.metrics.file_path,
+        )
+    });
+    sorted
 }
 
 fn map_sarif_level(score: i32) -> &'static str {
@@ -286,7 +320,7 @@ fn sanitize_for_terminal(input: &str) -> String {
 mod tests {
     use super::*;
     use crate::analyzer::metrics::FileMetrics;
-    use crate::analyzer::scoring::QualityStatus;
+    use crate::analyzer::scoring::{PeakFindings, QualityStatus};
     use tempfile::NamedTempFile;
 
     fn create_test_analysis() -> QualityAnalysis {
@@ -310,16 +344,16 @@ mod tests {
             duration_seconds: Some(123.0),
             cache_hit: false,
             content_sha256: Some("abc".to_string()),
-            error_codes: vec![],
+            ..FileMetrics::default()
         };
 
         QualityAnalysis {
-            file_path: "test.flac".to_string(),
             quality_score: 85,
             status: QualityStatus::Good,
             notes: "未发现明显的硬性技术问题。".to_string(),
             profile: "pop".to_string(),
             confidence: 1.0,
+            peak_findings: PeakFindings::default(),
             metrics,
         }
     }
@@ -376,6 +410,9 @@ mod tests {
         let content =
             std::fs::read_to_string(temp_file.path()).expect("failed to read generated jsonl");
         assert!(content.contains("\"质量分\":85"));
+        assert_eq!(content.matches("\"filePath\"").count(), 1);
+        let parsed: QualityAnalysis = serde_json::from_str(content.trim_end()).unwrap();
+        assert_eq!(parsed.metrics.file_path, "test.flac");
     }
 
     #[test]

@@ -32,3 +32,6 @@ pub mod cache;
 
 /// 安全文件输出模块，负责原子写入和路径安全检查。
 pub mod safe_io;
+
+/// 频谱和满幅平顶分析。
+pub mod spectrum;

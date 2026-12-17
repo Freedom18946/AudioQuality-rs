@@ -1,17 +1,17 @@
-use crate::analyzer::metrics::FileMetrics;
+use crate::analyzer::metrics::{FileMetrics, EXTRACTION_VERSION};
 use crate::analyzer::safe_io;
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileFingerprint {
     pub mtime_unix_secs: u64,
     pub file_size_bytes: u64,
@@ -58,62 +58,96 @@ impl AnalysisCache {
     }
 
     pub fn save(&self, path: &Path, safe_mode: bool) -> Result<()> {
-        let content = serde_json::to_string_pretty(self).context("序列化缓存失败")?;
-        safe_io::atomic_write_string(path, &content, safe_mode)
+        safe_io::atomic_write(path, safe_mode, |writer| {
+            serde_json::to_writer_pretty(writer, self).context("序列化缓存失败")
+        })
     }
 
     pub fn lookup(&self, file_path: &Path, fingerprint: &FileFingerprint) -> Option<FileMetrics> {
-        let key = normalize_cache_key(file_path);
-        let entry = self.entries.get(&key)?;
-
-        if entry.fingerprint.mtime_unix_secs == fingerprint.mtime_unix_secs
-            && entry.fingerprint.file_size_bytes == fingerprint.file_size_bytes
-            && entry.fingerprint.content_sha256 == fingerprint.content_sha256
+        let entry = self.entries.get(&normalize_cache_key(file_path))?;
+        if entry.fingerprint != *fingerprint
+            || entry.metrics.extraction_version != EXTRACTION_VERSION
         {
-            let mut metrics = entry.metrics.clone();
-            metrics.cache_hit = true;
-            return Some(metrics);
+            return None;
         }
 
-        None
+        let mut metrics = entry.metrics.clone();
+        metrics.cache_hit = metrics.extraction_complete();
+        Some(metrics)
     }
 
-    pub fn upsert(&mut self, file_path: &Path, fingerprint: FileFingerprint, metrics: FileMetrics) {
+    pub fn upsert(
+        &mut self,
+        file_path: &Path,
+        fingerprint: FileFingerprint,
+        metrics: &FileMetrics,
+    ) -> bool {
+        if metrics.cache_hit || !metrics.extraction_stages.has_progress() {
+            return false;
+        }
         let key = normalize_cache_key(file_path);
+        if self.entries.get(&key).is_some_and(|entry| {
+            entry.fingerprint == fingerprint
+                && entry.metrics.extraction_version == metrics.extraction_version
+                && entry.metrics.extraction_stages == metrics.extraction_stages
+                && entry.metrics.error_codes == metrics.error_codes
+        }) {
+            return false;
+        }
         self.entries.insert(
             key,
             CacheEntry {
                 fingerprint,
-                metrics,
+                metrics: metrics.clone(),
             },
         );
+        true
     }
 }
 
-pub fn fingerprint_file(path: &Path) -> Result<FileFingerprint> {
-    let metadata = path
-        .metadata()
-        .with_context(|| format!("读取文件元数据失败: {}", path.display()))?;
-
+pub fn fingerprint_file(path: &Path) -> Result<(FileFingerprint, Metadata)> {
+    let file =
+        File::open(path).with_context(|| format!("无法打开文件用于哈希: {}", path.display()))?;
+    let metadata = file.metadata()?;
+    ensure!(metadata.is_file(), "路径不是普通文件: {}", path.display());
     let mtime_unix_secs = metadata
         .modified()
         .ok()
         .and_then(system_time_to_unix_secs)
         .unwrap_or(0);
 
-    let file_size_bytes = metadata.len();
-    let content_sha256 = sha256_file(path)?;
-
-    Ok(FileFingerprint {
-        mtime_unix_secs,
-        file_size_bytes,
-        content_sha256,
-    })
+    let content_sha256 = sha256_file(file)?;
+    ensure_unchanged(path, &metadata)?;
+    Ok((
+        FileFingerprint {
+            mtime_unix_secs,
+            file_size_bytes: metadata.len(),
+            content_sha256,
+        },
+        metadata,
+    ))
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let file =
-        File::open(path).with_context(|| format!("无法打开文件用于哈希: {}", path.display()))?;
+pub fn ensure_unchanged(path: &Path, before: &Metadata) -> Result<()> {
+    let after = path.metadata()?;
+    let unchanged = before.len() == after.len() && before.modified()? == after.modified()?;
+    #[cfg(unix)]
+    let unchanged = {
+        use std::os::unix::fs::MetadataExt;
+        unchanged
+            && before.dev() == after.dev()
+            && before.ino() == after.ino()
+            && (before.ctime(), before.ctime_nsec()) == (after.ctime(), after.ctime_nsec())
+    };
+    ensure!(
+        unchanged,
+        "[E_FILE_CHANGED] 分析期间文件发生变化: {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn sha256_file(file: File) -> Result<String> {
     let mut reader = BufReader::new(file);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
@@ -131,7 +165,16 @@ fn sha256_file(path: &Path) -> Result<String> {
 
 fn normalize_cache_key(path: &Path) -> String {
     let canonical: PathBuf = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    canonical.to_string_lossy().into_owned()
+    if let Some(path) = canonical.to_str() {
+        return path.to_owned();
+    }
+    let hex: String = canonical
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!("\0{hex}")
 }
 
 fn system_time_to_unix_secs(time: SystemTime) -> Option<u64> {
@@ -141,44 +184,53 @@ fn system_time_to_unix_secs(time: SystemTime) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn sample_metrics() -> FileMetrics {
-        FileMetrics {
-            file_path: "/tmp/a.flac".to_string(),
-            file_size_bytes: 1,
-            lra: None,
-            peak_amplitude_db: None,
-            overall_rms_db: None,
-            rms_db_above_16k: None,
-            rms_db_above_18k: None,
-            rms_db_above_20k: None,
-            integrated_loudness_lufs: None,
-            true_peak_dbtp: None,
-            processing_time_ms: 1,
-            sample_rate_hz: None,
-            bitrate_kbps: None,
-            channels: None,
-            codec_name: None,
-            container_format: None,
-            duration_seconds: None,
-            cache_hit: false,
-            content_sha256: Some("abc".to_string()),
-            error_codes: vec![],
-        }
-    }
+    use crate::analyzer::metrics::{ExtractionStages, StageStatus::*};
 
     #[test]
-    fn test_cache_lookup_hit() {
+    fn cache_only_hits_completed_current_extraction() {
         let mut cache = AnalysisCache::default();
         let path = Path::new("/tmp/a.flac");
         let fp = FileFingerprint {
             mtime_unix_secs: 1,
             file_size_bytes: 1,
-            content_sha256: "abc".to_string(),
+            content_sha256: "abc".to_owned(),
         };
-        cache.upsert(path, fp.clone(), sample_metrics());
+        let mut metrics = FileMetrics {
+            extraction_version: EXTRACTION_VERSION,
+            extraction_stages: ExtractionStages {
+                probe: Failed,
+                loudness: Complete,
+                sample_stats: Complete,
+                highpass_16k: NotApplicable,
+                highpass_18k: NotApplicable,
+                highpass_20k: NotApplicable,
+                spectrum: Complete,
+            },
+            error_codes: vec!["E_TIMEOUT".to_owned()],
+            ..FileMetrics::default()
+        };
+        assert!(cache.upsert(path, fp.clone(), &metrics));
+        assert!(!cache.lookup(path, &fp).unwrap().cache_hit);
+        assert!(!cache.upsert(path, fp.clone(), &metrics));
 
-        let hit = cache.lookup(path, &fp).expect("expected cache hit");
+        metrics.extraction_stages.probe = Complete;
+        metrics.error_codes.clear();
+        assert!(cache.upsert(path, fp.clone(), &metrics));
+        let hit = cache.lookup(path, &fp).unwrap();
         assert!(hit.cache_hit);
+        assert!(!cache.upsert(path, fp.clone(), &hit));
+        assert!(cache
+            .lookup(
+                path,
+                &FileFingerprint {
+                    content_sha256: "changed".to_owned(),
+                    ..fp.clone()
+                }
+            )
+            .is_none());
+
+        metrics.extraction_version -= 1;
+        assert!(cache.upsert(path, fp.clone(), &metrics));
+        assert!(cache.lookup(path, &fp).is_none());
     }
 }

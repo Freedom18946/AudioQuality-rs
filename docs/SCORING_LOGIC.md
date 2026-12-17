@@ -1,61 +1,21 @@
-# 音频质量评分逻辑（v2）
+# 音频质量评分
 
-实现文件：`src/analyzer/scoring.rs`
+评分实现位于 `src/analyzer/scoring.rs`。
 
-## 评分档案（Profile）
+| 档案 | 响度目标 | 响度软范围 | 真峰值交付上限 |
+| --- | --- | --- | --- |
+| Pop | −9 LUFS | −13 至 −6 LUFS | +0.1 dBTP |
+| Broadcast | −23 LUFS | −25 至 −22 LUFS | −1.0 dBTP |
+| Archive | −18 LUFS | −24 至 −10 LUFS | −0.1 dBTP |
 
-- `pop`（默认）：面向 A-pop / J-pop / K-pop 流媒体交付
-- `broadcast`：面向广播响度目标
-- `archive`：面向存档/审计场景（响度约束更宽）
+综合响度及真峰值占 35 原始分，LRA 动态占 20 分，数据完整性占 10 分。合计按 65 分基准归一化，再执行码率、采样率、声道等扣分和高分区连续缩放。总分最高 99。低动态和真峰值交付超限最高 89 分，重建过载风险最高 92 分，满幅平顶最高 85 分，数据不完整最高 45 分。多个条件同时满足时取最低上限。
 
-`pop` 档案默认目标：
+真峰值超过档案交付上限会记录交付超限。真峰值超过 0 dBTP 会记录重建过载风险。波形平顶独立检测，每声道连续三个或更多相同满幅样本计一次。JSONL 和 SARIF 输出独立的布尔标志，CSV 输出交付超限、真峰值风险及平顶次数。
 
-- Target Loudness: `-9 LUFS`（宽松流行乐基线）
-- Loudness soft range: `-13 ~ -6 LUFS`
-- True Peak warning: `+0.1 dBTP`
-- True Peak critical: `+1.0 dBTP`
+## 频谱复核
 
-## 输入指标
+每约 250 ms 选取一个 4096 样本的 Hann 窗，按声道求 FFT 功率再汇总。`relativeEnergyAbove16kDb`、`relativeEnergyAbove18kDb`、`relativeEnergyAbove20kDb` 表示对应频带功率占总频谱功率的比例，单位 dB。
 
-- `integratedLoudnessLufs`（I）
-- `truePeakDbtp`（TP）
-- `lra`
-- 高频段 `rmsDbAbove16k/18k/20k`
-- ffprobe 元数据（采样率/码率/声道/codec/container）
+`cutoffRiskHz` 要求至少八个非静音窗口，且至少 80% 的窗口在同一候选频率显示稳定断崖。检测要求断崖前相邻两段均有信号，断崖后每 Hz 功率至少下降约 24 dB。该字段作为母带频谱复核提示，独立于综合评分。
 
-## 状态判定顺序（短路）
-
-1. `数据不完整`
-2. `可疑 (伪造)`（lossless 且高频极低）
-3. `疑似处理`
-4. `已削波`（TP 超过 critical）
-5. `真峰值风险`（TP 超过 warning）
-6. `响度偏离目标`
-7. `低码率`
-8. `低采样率`
-9. `单声道`
-10. `严重压缩` / `低动态`
-11. `质量良好`
-
-## 分数构成（0-99）
-
-- Compliance：35 分（LUFS + True Peak）
-- Dynamics：20 分（LRA）
-- Spectrum：25 分（16k/18k 高频能量）
-- Authenticity：10 分（无损真实性/高频一致性）
-- Integrity：10 分（完整性 + errorCodes）
-
-并附加 profile 相关扣分（低码率/低采样率/单声道等），最后按状态施加上限：
-
-- Suspicious 上限 25
-- Incomplete 上限 45
-- Clipped 上限 85
-- TruePeakRisk 上限 92
-
-最终分数存在硬上限 `99`，避免出现“满分拥挤”导致的区分度下降。
-此外，`90+` 设有 elite gate：只有关键指标（LUFS、True Peak、LRA、高频能量、码率）同时达标才允许进入 90 分以上。
-对于原始总分大于 `90` 但未通过 elite gate 的曲目，系统会结合原始高分进度和 `elite_readiness`（关键指标接近度）进行软压缩，映射到 `85-89` 区间，避免分数在 `89` 附近拥挤。
-
-## 置信度
-
-输出 `confidence`，根据关键字段缺失与 `errorCodes` 下降，范围 `[0.1, 1.0]`。
+`confidence` 范围为 `0.1` 至 `1.0`，由关键字段的缺失与错误码计算。

@@ -1,11 +1,15 @@
 use anyhow::{anyhow, Context, Result};
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use tempfile::Builder;
 
 /// 原子写入文件，避免符号链接跟随导致的外部文件覆盖风险。
-pub fn atomic_write_bytes(path: &Path, data: &[u8], safe_mode: bool) -> Result<()> {
+pub fn atomic_write(
+    path: &Path,
+    safe_mode: bool,
+    write: impl FnOnce(&mut BufWriter<&mut fs::File>) -> Result<()>,
+) -> Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| anyhow!("输出路径缺少父目录: {}", path.display()))?;
@@ -19,8 +23,13 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], safe_mode: bool) -> Result<(
         .tempfile_in(parent)
         .with_context(|| format!("无法在目录中创建临时文件: {}", parent.display()))?;
 
-    tmp.write_all(data)
-        .with_context(|| format!("写入临时文件失败: {}", path.display()))?;
+    {
+        let mut writer = BufWriter::new(tmp.as_file_mut());
+        write(&mut writer).with_context(|| format!("写入临时文件失败: {}", path.display()))?;
+        writer
+            .flush()
+            .with_context(|| format!("刷新临时文件失败: {}", path.display()))?;
+    }
     tmp.as_file()
         .sync_all()
         .with_context(|| format!("同步临时文件失败: {}", path.display()))?;
@@ -38,7 +47,9 @@ pub fn atomic_write_bytes(path: &Path, data: &[u8], safe_mode: bool) -> Result<(
 
 /// 原子写入字符串。
 pub fn atomic_write_string(path: &Path, content: &str, safe_mode: bool) -> Result<()> {
-    atomic_write_bytes(path, content.as_bytes(), safe_mode)
+    atomic_write(path, safe_mode, |writer| {
+        Ok(writer.write_all(content.as_bytes())?)
+    })
 }
 
 fn reject_symlink(path: &Path) -> Result<()> {

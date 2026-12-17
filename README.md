@@ -5,15 +5,15 @@ Rust 音频质量分析器，基于 FFmpeg/FFprobe 执行指标提取、质量�
 ## 功能
 
 - 递归扫描常见音频格式（wav/mp3/m4a/flac/aac/ogg/opus/wma/aiff/alac）
-- 并行提取指标：LRA、Peak、RMS、16k/18k/20k 高频能量
+- 固定分析首个音轨，探测后单次解码提取响度、峰值、RMS、相对频带能量和满幅平顶
 - `ffprobe` 元数据：采样率、码率、声道、编码器、容器、时长
-- 质量状态分类：`质量良好`、`数据不完整`、`可疑(伪造)`、`疑似处理`、`已削波`、`真峰值风险`、`响度偏离目标`、`严重压缩`、`低动态`、`低码率`、`低采样率`、`单声道`
+- 分别报告交付真峰值超限、重建过载风险、波形削波迹象和频谱断崖风险
 - 安全模式（默认开启）：
   - 原子写入输出文件
   - 拒绝写入到符号链接路径（防止链接覆盖）
   - 外部命令超时保护
   - 外部命令并发限流
-- 增量缓存（默认开启）：基于 `mtime + size + SHA-256` 跳过未变化文件
+- 增量缓存默认开启。每次核验 SHA-256，复用已完成的提取阶段，重试失败和待执行阶段
 - 输出格式：CSV、JSON（默认），可选 JSONL、SARIF
 
 ## 快速开始
@@ -44,7 +44,7 @@ AudioQuality-rs [PATH] [OPTIONS]
 - `--jsonl` 额外生成 `audio_quality_report.jsonl`
 - `--sarif` 额外生成 `audio_quality_report.sarif.json`
 - `--profile <pop|broadcast|archive>` 评分档案（默认 `pop`，面向 A-pop/J-pop/K-pop）
-  - `pop` 默认是宽松流行乐档案：约 `-9 LUFS` 目标、`+0.1 / +1.0 dBTP` 风险阈值
+  - `pop` 默认是宽松流行乐档案：约 `-9 LUFS` 目标、`+0.1 dBTP` 交付阈值
 
 ## 输出文件
 
@@ -65,11 +65,12 @@ AudioQuality-rs [PATH] [OPTIONS]
 
 - `Compliance`：基于 `Integrated LUFS` + `True Peak dBTP`
 - `Dynamics`：基于 `LRA`
-- `Spectrum/Authenticity`：基于高频段 RMS 与容器/编码推断
 - `Integrity`：基于关键字段完整性与错误码
 - 默认 `pop` 档案以流媒体音乐为目标（A-pop/J-pop/K-pop），可切换 `broadcast/archive`
-- `90+` 仅授予通过 elite gate 的曲目（关键指标同时优秀）
-- 未通过 elite gate 但原始总分大于 `90` 的曲目，会按 `elite_readiness` 连续压缩到 `85-89`，避免大量堆积在单一分数
+- 三个档案的 LRA 动态分在所有分段边界连续。低动态最高 89 分
+- 频谱断崖作为复核提示独立报告
+
+批量扫描汇总发现、成功、失败及遍历失败数。有失败时生成报告后返回非零退出码。详见 [评分逻辑](docs/SCORING_LOGIC.md)。
 
 ## 开发与测试
 
@@ -79,4 +80,4 @@ cargo clippy --all-targets --all-features
 cargo test
 ```
 
-当前测试：`24` 个测试，覆盖评分/报告/主配置逻辑。
+使用 PATH 中的 `ffmpeg` 和 `ffprobe` 运行音频夹具测试。

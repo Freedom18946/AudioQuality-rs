@@ -1,61 +1,15 @@
-# FFmpeg/FFprobe 指标提取逻辑
+# FFmpeg/ffprobe 指标提取
 
-实现文件：`src/analyzer/ffmpeg.rs`
+`src/analyzer/ffmpeg.rs` 先用 ffprobe 找到首个音轨。FFmpeg 滤镜图显式绑定 `[0:a:0]`，同时计算 ebur128 响度、样本峰值和 RMS、高通 RMS，以及供 Rust 分析的浮点 PCM。正常冷扫每个文件最多执行一次 ffprobe 和一次 FFmpeg 解码。
 
-## 1. 执行模型
+ffprobe 读取首轨编码、采样率、声道数、时长及码率。容器级时长和码率只在容器只有一个流时作为后备。文件级元数据中的容器格式仍表示容器本身。
 
-- 每个文件内部并发执行 5 个 `ffmpeg` 任务：
-  - `ebur128=peak=true` 提取 `LRA + Integrated LUFS + True Peak`
-  - `astats` 提取 peak/rms
-  - `highpass+astats` 提取 `>16k`, `>18k`, `>20k` RMS
-- 额外执行 1 个 `ffprobe` 任务提取元数据
-- 全部外部命令经过统一执行器：
-  - 超时控制（`command_timeout`）
-  - 全局并发控制（`ProcessLimiter`）
-  - stdout/stderr 并发读取，避免管道阻塞
+## 测量字段
 
-## 2. 安全与稳定性策略
+- `lra`、`integratedLoudnessLufs`、`truePeakDbtp` 来自 ebur128 的最终摘要。
+- `peakAmplitudeDb` 和 `overallRmsDb` 来自 astats 总体统计。
+- `rmsDbAbove16k/18k/20k` 保留高通滤波测量。滤波过渡带会贡献能量。达到 Nyquist 频率的高通阶段标记为 `notApplicable`。
+- `spectrum` 报告抽样 FFT 的相对频带功率、稳定断崖、分析窗口数及连续满幅平顶次数。参见 [评分逻辑](SCORING_LOGIC.md)。
+- 测得的负无穷电平用 `-200` dB 表示。无法提取或不适用的字段为 `null`。
 
-- 外部命令超时后会主动 `kill`，并记录 `E_TIMEOUT`
-- 命令失败返回 `E_EXEC_FAILED`
-- 解析失败返回 `E_PARSE_*`
-- 所有错误码最终写入 `FileMetrics.errorCodes`，便于审计
-
-## 3. 解析规则
-
-### 响度与真峰值（ebur128）
-
-- 从 summary 解析：
-  - `I: ... LUFS`（integrated loudness）
-  - `LRA: ... LU`
-  - `Peak: ... dBFS`（true peak）
-- `LRA` 和 `true peak` 支持流式日志兜底解析
-
-### Peak / RMS（astats）
-
-- 使用 `Overall` 统计块解析
-- 正则不再绑定 `Parsed_astats_0/1`，提升跨版本兼容性
-
-### 高频 RMS（highpass + astats）
-
-- 解析 `Overall` 中的 `RMS level dB`
-
-### ffprobe 元数据
-
-读取以下字段：
-
-- `codec_name`
-- `sample_rate`
-- `channels`
-- `bit_rate`（stream 优先，format 兜底）
-- `format_name`
-- `duration`
-
-## 4. 输出字段
-
-`process_file()` 最终输出：
-
-- 音频技术指标（Integrated LUFS / True Peak / LRA / Peak / RMS / 高频 RMS）
-- ffprobe 元数据（采样率/码率/声道/编码器/容器/时长）
-- `processingTimeMs`
-- `errorCodes`
+外部进程共享并发上限并受单命令超时约束。stderr 保留最后 64 KiB，PCM 通过有界缓冲读取。缺少 ffprobe 时，仍尝试首轨响度和样本统计。缓存按提取版本及阶段状态独立重试缺失指标。

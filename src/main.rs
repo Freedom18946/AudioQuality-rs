@@ -83,7 +83,7 @@ struct AppConfig {
 #[derive(Debug)]
 struct ProcessedRecord {
     metrics: FileMetrics,
-    fingerprint: FileFingerprint,
+    fingerprint: Option<FileFingerprint>,
 }
 
 fn show_menu() -> Result<()> {
@@ -205,7 +205,7 @@ fn find_ffprobe_path(ffmpeg_path: &Path) -> Option<PathBuf> {
         return Some(path);
     }
 
-    println!("未找到 ffprobe，将跳过采样率/码率/声道等元数据分析。");
+    println!("未找到 ffprobe。扫描会记录未完成的探测及频谱阶段。");
     None
 }
 
@@ -240,36 +240,51 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
 
     println!("正在扫描文件夹: {}", base_folder_path.display());
 
-    let audio_files: Vec<PathBuf> = WalkDir::new(base_folder_path)
-        .into_iter()
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_file())
-        .map(|e| e.into_path())
-        .filter(|path| {
-            path.extension()
-                .and_then(|s| s.to_str())
-                .map(|ext| SUPPORTED_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
-                .unwrap_or(false)
-        })
-        .collect();
+    let mut audio_files = Vec::new();
+    let mut walk_failures = Vec::new();
+    for entry in WalkDir::new(base_folder_path).sort_by_file_name() {
+        match entry {
+            Ok(entry) if entry.file_type().is_file() => {
+                let path = entry.into_path();
+                if path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| {
+                        SUPPORTED_EXTENSIONS
+                            .iter()
+                            .any(|supported| ext.eq_ignore_ascii_case(supported))
+                    })
+                {
+                    audio_files.push(path);
+                }
+            }
+            Ok(_) => {}
+            Err(error) => walk_failures.push(failed_metrics(
+                error.path().unwrap_or(base_folder_path),
+                "E_WALK",
+                error.to_string(),
+            )),
+        }
+    }
 
-    if audio_files.is_empty() {
+    if audio_files.is_empty() && walk_failures.is_empty() {
         println!("在指定路径下没有找到支持的音频文件。");
         return Ok(());
     }
 
     let total_files = audio_files.len();
+    let walk_failure_count = walk_failures.len();
     println!("扫描完成，找到 {total_files} 个音频文件。开始分析...");
 
     let cache_path = base_folder_path.join(".audio_quality_cache.json");
     let mut cache_data = if config.cache_enabled {
-        AnalysisCache::load(&cache_path).with_context(|| {
-            format!("加载增量缓存失败，请检查缓存文件: {}", cache_path.display())
-        })?
+        AnalysisCache::load(&cache_path).unwrap_or_else(|error| {
+            eprintln!("加载增量缓存失败，将重新提取: {error:#}");
+            AnalysisCache::default()
+        })
     } else {
         AnalysisCache::default()
     };
-    let cache_snapshot = cache_data.clone();
 
     let processing_config = ffmpeg::ProcessingConfig {
         ffmpeg_path,
@@ -285,76 +300,74 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
     .unwrap_or_else(|_| ProgressStyle::default_bar());
     bar.set_style(style.progress_chars("#>- "));
 
-    let processed_records: Vec<ProcessedRecord> = audio_files
+    let processed_records: Vec<_> = audio_files
         .into_par_iter()
-        .filter_map(|path| {
-            let filename = path
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
+        .map(|path| {
+            let filename = path.file_name().unwrap_or_default().to_string_lossy();
             bar.set_message(sanitize_for_terminal(&filename));
 
-            let result = process_one_file(
-                &path,
-                &processing_config,
-                &cache_snapshot,
-                config.cache_enabled,
-            );
+            let record =
+                process_one_file(&path, &processing_config, &cache_data, config.cache_enabled)
+                    .unwrap_or_else(|error| {
+                        let detail = format!("{error:#}");
+                        let code = if detail.contains("[E_FILE_CHANGED]") {
+                            "E_FILE_CHANGED"
+                        } else {
+                            "E_READ_FILE"
+                        };
+                        ProcessedRecord {
+                            metrics: failed_metrics(&path, code, detail),
+                            fingerprint: None,
+                        }
+                    });
             bar.inc(1);
-
-            match result {
-                Ok(record) => Some(record),
-                Err(e) => {
-                    bar.println(format!("处理失败 [{}]: {e}", path.display()));
-                    None
-                }
-            }
+            (path, record)
         })
         .collect();
     bar.finish_with_message("数据提取完成。");
 
-    let mut results: Vec<FileMetrics> = Vec::with_capacity(processed_records.len());
-    let mut cache_hits = 0usize;
-    for record in processed_records {
-        if record.metrics.cache_hit {
-            cache_hits += 1;
-        }
-        if config.cache_enabled {
-            cache_data.upsert(
-                &PathBuf::from(&record.metrics.file_path),
-                record.fingerprint,
-                record.metrics.clone(),
-            );
+    let mut results = Vec::with_capacity(total_files + walk_failure_count);
+    let mut cache_hits = 0;
+    let mut succeeded = 0;
+    let mut cache_changed = false;
+    for (path, record) in processed_records {
+        cache_hits += usize::from(record.metrics.cache_hit);
+        succeeded += usize::from(record.metrics.extraction_complete());
+        if let Some(fingerprint) = record.fingerprint {
+            cache_changed |= cache_data.upsert(&path, fingerprint, &record.metrics);
         }
         results.push(record.metrics);
     }
-    println!("缓存命中: {cache_hits}/{}", results.len());
+    results.extend(walk_failures);
+    let failed = total_files - succeeded;
+    println!("缓存命中: {cache_hits}/{total_files}");
+    println!(
+        "发现: {total_files} | 成功: {succeeded} | 失败: {failed} | 遍历失败: {walk_failure_count}"
+    );
 
-    if config.cache_enabled {
+    let cache_save = if cache_changed {
         cache_data
             .save(&cache_path, config.safe_mode)
-            .with_context(|| format!("保存缓存失败: {}", cache_path.display()))?;
-        println!("缓存已更新: {}", cache_path.display());
-    }
+            .with_context(|| format!("保存缓存失败: {}", cache_path.display()))
+    } else {
+        Ok(())
+    };
+    drop(cache_data);
+
+    let json_output_path = base_folder_path.join("analysis_data.json");
+    safe_io::atomic_write(&json_output_path, config.safe_mode, |writer| {
+        serde_json::to_writer_pretty(writer, &results).context("序列化原始数据失败")
+    })?;
+    println!("原始数据已保存到: {}", json_output_path.display());
 
     println!("正在进行质量评分分析...");
     let scorer = QualityScorer::with_profile(config.scoring_profile);
-    let quality_analyses = scorer.analyze_files(&results);
-
+    let quality_analyses = scorer.analyze_files(results);
     let report_generator = ReportGenerator::new(config.safe_mode);
 
     let csv_output_path = base_folder_path.join("audio_quality_report.csv");
     report_generator.generate_csv_report(&quality_analyses, &csv_output_path)?;
-
     report_generator.display_summary(&quality_analyses);
-
-    let json_output_path = base_folder_path.join("analysis_data.json");
-    println!("\n正在保存原始数据到: {}", json_output_path.display());
-    let json_content = serde_json::to_string_pretty(&results)?;
-    safe_io::atomic_write_string(&json_output_path, &json_content, config.safe_mode)
-        .context("无法写入 analysis_data.json 文件")?;
-    println!("原始数据保存成功。");
 
     if config.emit_jsonl {
         let jsonl_path = base_folder_path.join("audio_quality_report.jsonl");
@@ -370,34 +383,55 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
         "\n分析结束时间: {}",
         Local::now().format("%Y-%m-%d %H:%M:%S")
     );
+    cache_save?;
+    if failed > 0 || walk_failure_count > 0 {
+        return Err(anyhow!(
+            "扫描有失败记录。音频分析失败 {failed} 个，遍历失败 {walk_failure_count} 处。"
+        ));
+    }
     println!("--- 分析流程完成 ---");
     Ok(())
+}
+
+fn failed_metrics(path: &Path, code: &str, detail: String) -> FileMetrics {
+    FileMetrics {
+        file_path: path.to_string_lossy().into_owned(),
+        extraction_version: crate::analyzer::metrics::EXTRACTION_VERSION,
+        error_codes: vec![code.to_owned()],
+        scan_error: Some(detail),
+        ..FileMetrics::default()
+    }
 }
 
 fn process_one_file(
     path: &Path,
     processing_config: &ffmpeg::ProcessingConfig,
-    cache_snapshot: &AnalysisCache,
+    cache: &AnalysisCache,
     cache_enabled: bool,
 ) -> Result<ProcessedRecord> {
-    let fingerprint = cache::fingerprint_file(path)?;
-
-    if cache_enabled {
-        if let Some(mut metrics) = cache_snapshot.lookup(path, &fingerprint) {
-            metrics.processing_time_ms = 0;
-            return Ok(ProcessedRecord {
-                metrics,
-                fingerprint,
-            });
-        }
+    let (fingerprint, metadata) = cache::fingerprint_file(path)?;
+    let mut metrics = if cache_enabled {
+        cache.lookup(path, &fingerprint).unwrap_or_default()
+    } else {
+        FileMetrics::default()
+    };
+    metrics.file_path = path.to_string_lossy().into_owned();
+    if metrics.cache_hit {
+        metrics.processing_time_ms = 0;
+        return Ok(ProcessedRecord {
+            metrics,
+            fingerprint: None,
+        });
     }
 
-    let mut metrics = ffmpeg::process_file(path, processing_config)?;
+    metrics.file_size_bytes = fingerprint.file_size_bytes;
     metrics.content_sha256 = Some(fingerprint.content_sha256.clone());
+    ffmpeg::process_file(path, processing_config, &mut metrics);
+    cache::ensure_unchanged(path, &metadata)?;
 
     Ok(ProcessedRecord {
         metrics,
-        fingerprint,
+        fingerprint: cache_enabled.then_some(fingerprint),
     })
 }
 

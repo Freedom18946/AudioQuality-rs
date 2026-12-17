@@ -9,7 +9,8 @@
 - 基础字段：`filePath`、`fileSizeBytes`、`processingTimeMs`
 - ffmpeg 指标：`lra`、`integratedLoudnessLufs`、`truePeakDbtp`、`peakAmplitudeDb`、`overallRmsDb`、`rmsDbAbove16k/18k/20k`
 - ffprobe 指标：`sampleRateHz`、`bitrateKbps`、`channels`、`codecName`、`containerFormat`、`durationSeconds`
-- 缓存/审计字段：`cacheHit`、`contentSha256`、`errorCodes`
+- 缓存与审计字段包括 `cacheHit`、`contentSha256`、`errorCodes`、`extractionVersion`、`extractionStages`、`scanError`
+- `spectrum` 包括相对频带能量、断崖复核频率、分析窗口数及满幅平顶次数
 
 ### QualityStatus
 
@@ -17,9 +18,8 @@
 
 - `Good`（质量良好）
 - `Incomplete`（数据不完整）
-- `Suspicious`（可疑/伪造）
-- `Processed`（疑似处理）
-- `Clipped`（已削波）
+- `Clipped`（波形削波迹象）
+- `PeakDeliveryExceeded`（超交付真峰值阈值）
 - `TruePeakRisk`（真峰值风险）
 - `LoudnessOffTarget`（响度偏离目标）
 - `SeverelyCompressed`（严重压缩）
@@ -32,13 +32,13 @@
 
 评分结果结构：
 
-- `filePath`
 - `质量分`
 - `状态`
 - `备注`
 - `profile`
 - `confidence`
-- `FileMetrics` 展平字段
+- `peakDeliveryExceeded`、`truePeakRisk`、`waveformClippingEvidence`
+- `FileMetrics` 展平字段，含唯一的 `filePath`
 
 ## FFmpeg/FFprobe 处理 API
 
@@ -62,13 +62,13 @@ pub struct ProcessingConfig {
 ### process_file
 
 ```rust
-pub fn process_file(path: &Path, config: &ProcessingConfig) -> Result<FileMetrics>
+pub fn process_file(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics)
 ```
 
 行为：
 
-- 并发执行多个 ffmpeg 分析任务
-- 执行 ffprobe 元数据采集（若可用）
+- 先探测首个音轨，再运行一个 FFmpeg 滤镜图补齐缺少的指标
+- 保留同一内容与提取版本的已完成阶段
 - 汇总并输出 `errorCodes`（如 `E_TIMEOUT`, `E_PARSE_LRA`）
 
 ## 缓存 API
@@ -83,15 +83,15 @@ pub fn process_file(path: &Path, config: &ProcessingConfig) -> Result<FileMetric
 ### fingerprint_file
 
 ```rust
-pub fn fingerprint_file(path: &Path) -> Result<FileFingerprint>
+pub fn fingerprint_file(path: &Path) -> Result<(FileFingerprint, Metadata)>
 ```
 
 生成 `mtime + size + SHA-256` 指纹。
 
 ### AnalysisCache::lookup / upsert
 
-- `lookup` 命中后返回 `cacheHit=true` 的 `FileMetrics`
-- `upsert` 更新缓存内容
+- `lookup` 仅对完整提取标记 `cacheHit=true`，也可返回部分指标供重试
+- `upsert` 返回条目是否变化，供调用方决定是否写盘
 
 ## 报告 API
 
@@ -129,7 +129,7 @@ pub fn generate_sarif_report<P: AsRef<Path>>(&self, analyses: &[QualityAnalysis]
 
 文件：`src/analyzer/safe_io.rs`
 
-- `atomic_write_bytes(path, data, safe_mode)`
+- `atomic_write(path, safe_mode, write)`
 - `atomic_write_string(path, content, safe_mode)`
 
 安全模式下会拒绝符号链接路径并使用原子替换写入，防止链接覆盖风险。

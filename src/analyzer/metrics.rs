@@ -7,22 +7,70 @@
 
 use serde::{Deserialize, Serialize};
 
-/// `AudioStats` 结构体是一个辅助性的数据容器。
-/// 它用于临时存储从 FFmpeg 的 `astats` 滤波器一次性返回的两个关键指标：
-/// 峰值电平 (Peak level) 和均方根 (RMS) 电平。
-///
-/// `#[derive(...)]` 宏会自动为结构体实现一些有用的 trait：
-/// - `Debug`: 允许使用 `{:?}` 格式化打印结构体，方便调试。
-/// - `Default`: 允许创建此结构体的默认实例（所有字段为 `None`）。
-/// - `Clone`, `Copy`: 允许高效地复制此结构体的实例。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct AudioStats {
-    /// 音频的峰值电平，单位是分贝 (dB)。
-    /// `Option<f64>` 表示这个值可能不存在（例如，如果 FFmpeg 解析失败）。
-    pub peak_db: Option<f64>,
-    /// 音频的均方根 (RMS) 电平，单位是分贝 (dB)。
-    /// 这反映了音频的平均功率。
-    pub rms_db: Option<f64>,
+pub const EXTRACTION_VERSION: u32 = 2;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum StageStatus {
+    #[default]
+    Pending,
+    Complete,
+    Failed,
+    NotApplicable,
+}
+
+impl StageStatus {
+    pub fn needs_run(self) -> bool {
+        matches!(self, Self::Pending | Self::Failed)
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExtractionStages {
+    pub probe: StageStatus,
+    pub loudness: StageStatus,
+    pub sample_stats: StageStatus,
+    pub highpass_16k: StageStatus,
+    pub highpass_18k: StageStatus,
+    pub highpass_20k: StageStatus,
+    pub spectrum: StageStatus,
+}
+
+impl ExtractionStages {
+    fn statuses(&self) -> [StageStatus; 7] {
+        [
+            self.probe,
+            self.loudness,
+            self.sample_stats,
+            self.highpass_16k,
+            self.highpass_18k,
+            self.highpass_20k,
+            self.spectrum,
+        ]
+    }
+
+    pub fn complete(&self) -> bool {
+        self.statuses().iter().all(|status| !status.needs_run())
+    }
+
+    pub fn has_progress(&self) -> bool {
+        self.statuses().contains(&StageStatus::Complete)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SpectrumMetrics {
+    /// FFT 带内能量与总能量之比，单位 dB。-200 表示低于报告下限。
+    pub relative_energy_above_16k_db: Option<f64>,
+    pub relative_energy_above_18k_db: Option<f64>,
+    pub relative_energy_above_20k_db: Option<f64>,
+    /// 在足量分析窗口中重复出现的频谱断崖中心频率。
+    pub cutoff_risk_hz: Option<u32>,
+    pub analyzed_windows: u64,
+    /// 每声道连续至少三个相同满幅样本计一次。
+    pub full_scale_plateau_runs: u64,
 }
 
 /// `FileMetrics` 结构体是核心数据模型，用于存储从单个音频文件中提取的所有最终技术指标。
@@ -64,17 +112,17 @@ pub struct FileMetrics {
     #[serde(rename = "overallRmsDb")]
     pub overall_rms_db: Option<f64>,
 
-    /// 16kHz 以上频段的 RMS 电平，单位是分贝 (dB)。
+    /// 16kHz 高通滤波后的 RMS 电平，单位是分贝 (dB)。
     /// 用于辅助判断高频信息的丰富程度。
     #[serde(rename = "rmsDbAbove16k")]
     pub rms_db_above_16k: Option<f64>,
 
-    /// 18kHz 以上频段的 RMS 电平，单位是分贝 (dB)。
+    /// 18kHz 高通滤波后的 RMS 电平，单位是分贝 (dB)。
     #[serde(rename = "rmsDbAbove18k")]
     pub rms_db_above_18k: Option<f64>,
 
-    /// 20kHz 以上频段的 RMS 电平，单位是分贝 (dB)。
-    /// 这是判断“假无损”的重要参考指标之一。
+    /// 20kHz 高通滤波后的 RMS 电平，单位是分贝 (dB)。
+    /// 由高通滤波器估算，包含过渡带贡献。
     #[serde(rename = "rmsDbAbove20k")]
     pub rms_db_above_20k: Option<f64>,
 
@@ -126,4 +174,32 @@ pub struct FileMetrics {
     /// 风险/失败原因码（例如 E_TIMEOUT, E_PARSE_LRA）。
     #[serde(rename = "errorCodes", default)]
     pub error_codes: Vec<String>,
+
+    #[serde(rename = "extractionVersion", default)]
+    pub extraction_version: u32,
+
+    #[serde(rename = "extractionStages", default)]
+    pub extraction_stages: ExtractionStages,
+
+    #[serde(default)]
+    pub spectrum: Option<SpectrumMetrics>,
+
+    #[serde(rename = "scanError", default, skip_serializing_if = "Option::is_none")]
+    pub scan_error: Option<String>,
+
+    /// 正满幅样本值，供恢复分析时使用。
+    #[serde(
+        rename = "positiveFullScale",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub positive_full_scale: Option<f32>,
+}
+
+impl FileMetrics {
+    pub fn extraction_complete(&self) -> bool {
+        self.extraction_version == EXTRACTION_VERSION
+            && self.extraction_stages.complete()
+            && self.error_codes.is_empty()
+    }
 }
