@@ -1,7 +1,7 @@
 mod analyzer;
 
 use crate::analyzer::{
-    cache::{self, AnalysisCache, FileFingerprint},
+    cache::{self, AnalysisCache, FileFingerprint, ToolIdentity},
     ffmpeg,
     metrics::FileMetrics,
     report::ReportGenerator,
@@ -13,11 +13,10 @@ use chrono::Local;
 use clap::Parser;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use std::env;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use walkdir::WalkDir;
 use which::which;
 
@@ -30,7 +29,7 @@ const SUPPORTED_EXTENSIONS: [&str; 10] = [
     author,
     version,
     about = "一个基于 FFmpeg 的纯 Rust 音频质量分析工具",
-    long_about = "递归扫描目录中的音频文件，提取技术指标并输出 CSV/JSON 报告。默认启用安全模式（原子写入、符号链接防护、超时与并发限制）。"
+    long_about = "递归扫描目录中的音频文件，提取技术指标并发布 CSV/JSON 报告。批次报告和增量缓存保存在目标目录的 .audio-quality 工作区中。"
 )]
 struct Cli {
     #[arg(value_name = "PATH", help = "要递归扫描和处理的音频文件夹路径")]
@@ -49,8 +48,14 @@ struct Cli {
     )]
     max_ffmpeg_processes: Option<usize>,
 
-    #[arg(long, help = "禁用安全模式（不推荐）")]
+    #[arg(long, help = "放宽单文件报告输出路径检查（不推荐）")]
     unsafe_mode: bool,
+
+    #[arg(long, value_name = "EXECUTABLE", help = "显式指定 FFmpeg 可执行文件")]
+    ffmpeg: Option<PathBuf>,
+
+    #[arg(long, value_name = "EXECUTABLE", help = "显式指定 FFprobe 可执行文件")]
+    ffprobe: Option<PathBuf>,
 
     #[arg(long, help = "禁用增量缓存（默认开启）")]
     no_cache: bool,
@@ -78,6 +83,8 @@ struct AppConfig {
     emit_jsonl: bool,
     emit_sarif: bool,
     scoring_profile: ScoringProfile,
+    ffmpeg: Option<PathBuf>,
+    ffprobe: Option<PathBuf>,
 }
 
 #[derive(Debug)]
@@ -100,17 +107,20 @@ fn interactive_mode(config: &AppConfig) -> Result<()> {
         show_menu()?;
 
         let mut choice = String::new();
-        io::stdin().read_line(&mut choice)?;
+        if io::stdin().read_line(&mut choice)? == 0 {
+            break;
+        }
 
         match choice.trim() {
             "1" => {
                 println!("\n准备开始音频质量分析...");
                 match get_path_from_user_interaction() {
-                    Ok(path) => {
+                    Ok(Some(path)) => {
                         if let Err(e) = run_analysis(&path, config) {
                             eprintln!("\n分析过程中发生错误: {e}");
                         }
                     }
+                    Ok(None) => break,
                     Err(e) => {
                         eprintln!("\n无法获取有效路径: {e}");
                     }
@@ -126,7 +136,7 @@ fn interactive_mode(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-fn get_path_from_user_interaction() -> Result<PathBuf> {
+fn get_path_from_user_interaction() -> Result<Option<PathBuf>> {
     println!("\n请输入音频文件夹路径（支持相对路径或绝对路径）");
 
     loop {
@@ -134,8 +144,10 @@ fn get_path_from_user_interaction() -> Result<PathBuf> {
         io::stdout().flush()?;
 
         let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        let path_str = input.trim();
+        if io::stdin().read_line(&mut input)? == 0 {
+            return Ok(None);
+        }
+        let path_str = input.trim_end_matches(['\r', '\n']);
 
         if path_str.is_empty() {
             eprintln!("路径不能为空，请重试。");
@@ -144,7 +156,10 @@ fn get_path_from_user_interaction() -> Result<PathBuf> {
 
         let path = PathBuf::from(path_str);
         if path.is_dir() {
-            return path.canonicalize().context("路径规范化失败，请检查权限");
+            return path
+                .canonicalize()
+                .map(Some)
+                .context("路径规范化失败，请检查权限");
         }
 
         if path.exists() {
@@ -155,58 +170,35 @@ fn get_path_from_user_interaction() -> Result<PathBuf> {
     }
 }
 
-fn find_ffmpeg_path() -> Result<PathBuf> {
-    if let Ok(path) = which("ffmpeg") {
-        println!("成功在 PATH 中找到 ffmpeg: {}", path.display());
-        return Ok(path);
+fn find_ffmpeg_path(explicit: Option<&Path>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return explicit_tool(path);
     }
-
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = env::current_dir() {
-        candidates.push(cwd.join("resources/ffmpeg"));
-    }
-
-    if let Ok(current_exe_path) = env::current_exe() {
-        if let Some(project_root) = current_exe_path.ancestors().nth(3) {
-            candidates.push(project_root.join("resources/ffmpeg"));
-        }
-    }
-
-    for candidate in candidates {
-        if candidate.is_file() {
-            println!(
-                "未在 PATH 找到 ffmpeg，使用备用路径: {}",
-                candidate.display()
-            );
-            return Ok(candidate);
-        }
-    }
-
-    Err(anyhow!(
-        "在 PATH 与 resources 目录中均未找到 ffmpeg，可执行文件缺失。"
-    ))
+    which("ffmpeg").context("未找到 ffmpeg。请安装 FFmpeg，或使用 --ffmpeg 指定路径。")
 }
 
-fn find_ffprobe_path(ffmpeg_path: &Path) -> Option<PathBuf> {
-    if let Ok(path) = which("ffprobe") {
-        println!("成功在 PATH 中找到 ffprobe: {}", path.display());
-        return Some(path);
+fn explicit_tool(path: &Path) -> Result<PathBuf> {
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("无法定位可执行文件: {:?}", path))?;
+    which(&path).with_context(|| format!("文件不可执行: {:?}", path))
+}
+
+fn find_ffprobe_path(explicit: Option<&Path>, ffmpeg_path: &Path) -> Result<Option<PathBuf>> {
+    if let Some(path) = explicit {
+        return explicit_tool(path).map(Some);
     }
 
-    let sibling = ffmpeg_path
-        .parent()
-        .map(|parent| parent.join("ffprobe"))
-        .filter(|path| path.is_file());
-    if let Some(path) = sibling {
-        println!(
-            "未在 PATH 找到 ffprobe，使用同目录备用路径: {}",
-            path.display()
-        );
-        return Some(path);
-    }
+    let sibling_name = format!("ffprobe{}", std::env::consts::EXE_SUFFIX);
+    Ok(which(ffmpeg_path.with_file_name(sibling_name))
+        .ok()
+        .or_else(|| which("ffprobe").ok()))
+}
 
-    println!("未找到 ffprobe。扫描会记录未完成的探测及频谱阶段。");
-    None
+fn tool_checksum(path: &Path) -> Result<String> {
+    let executable = path.canonicalize()?;
+    let file = safe_io::open_regular(&executable, false)?;
+    cache::sha256_file(&file).with_context(|| format!("无法获取工具标识: {:?}", executable))
 }
 
 fn sanitize_for_terminal(input: &str) -> String {
@@ -235,14 +227,17 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
         config.scoring_profile.as_str()
     );
 
-    let ffmpeg_path = find_ffmpeg_path()?;
-    let ffprobe_path = find_ffprobe_path(&ffmpeg_path);
-
-    println!("正在扫描文件夹: {}", base_folder_path.display());
+    println!("正在扫描文件夹: {:?}", base_folder_path);
+    let workspace = safe_io::ScanWorkspace::open(base_folder_path)?;
+    let reports_dir = base_folder_path.join(safe_io::WORKSPACE_NAME);
 
     let mut audio_files = Vec::new();
     let mut walk_failures = Vec::new();
-    for entry in WalkDir::new(base_folder_path).sort_by_file_name() {
+    for entry in WalkDir::new(base_folder_path)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_entry(|entry| entry.path() != reports_dir)
+    {
         match entry {
             Ok(entry) if entry.file_type().is_file() => {
                 let path = entry.into_path();
@@ -267,16 +262,11 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
         }
     }
 
-    if audio_files.is_empty() && walk_failures.is_empty() {
-        println!("在指定路径下没有找到支持的音频文件。");
-        return Ok(());
-    }
-
     let total_files = audio_files.len();
     let walk_failure_count = walk_failures.len();
     println!("扫描完成，找到 {total_files} 个音频文件。开始分析...");
 
-    let cache_path = base_folder_path.join(".audio_quality_cache.json");
+    let cache_path = workspace.cache_path();
     let mut cache_data = if config.cache_enabled {
         AnalysisCache::load(&cache_path).unwrap_or_else(|error| {
             eprintln!("加载增量缓存失败，将重新提取: {error:#}");
@@ -286,13 +276,6 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
         AnalysisCache::default()
     };
 
-    let processing_config = ffmpeg::ProcessingConfig {
-        ffmpeg_path,
-        ffprobe_path,
-        command_timeout: config.command_timeout,
-        process_limiter: ffmpeg::ProcessLimiter::new(config.max_ffmpeg_processes),
-    };
-
     let bar = ProgressBar::new(total_files as u64);
     let style = ProgressStyle::with_template(
         "{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {pos}/{len} ({percent}%) - {msg}",
@@ -300,44 +283,68 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
     .unwrap_or_else(|_| ProgressStyle::default_bar());
     bar.set_style(style.progress_chars("#>- "));
 
-    let processed_records: Vec<_> = audio_files
-        .into_par_iter()
-        .map(|path| {
-            let filename = path.file_name().unwrap_or_default().to_string_lossy();
-            bar.set_message(sanitize_for_terminal(&filename));
-
-            let record =
-                process_one_file(&path, &processing_config, &cache_data, config.cache_enabled)
-                    .unwrap_or_else(|error| {
-                        let detail = format!("{error:#}");
-                        let code = if detail.contains("[E_FILE_CHANGED]") {
-                            "E_FILE_CHANGED"
-                        } else {
-                            "E_READ_FILE"
-                        };
-                        ProcessedRecord {
-                            metrics: failed_metrics(&path, code, detail),
-                            fingerprint: None,
-                        }
-                    });
-            bar.inc(1);
-            (path, record)
-        })
-        .collect();
-    bar.finish_with_message("数据提取完成。");
-
     let mut results = Vec::with_capacity(total_files + walk_failure_count);
     let mut cache_hits = 0;
     let mut succeeded = 0;
-    let mut cache_changed = false;
-    for (path, record) in processed_records {
-        cache_hits += usize::from(record.metrics.cache_hit);
-        succeeded += usize::from(record.metrics.extraction_complete());
-        if let Some(fingerprint) = record.fingerprint {
-            cache_changed |= cache_data.upsert(&path, fingerprint, &record.metrics);
+    let mut cache_changed = config.cache_enabled && cache_data.prune_deleted();
+    if !audio_files.is_empty() {
+        let ffmpeg_path = find_ffmpeg_path(config.ffmpeg.as_deref())?;
+        let ffprobe_path = find_ffprobe_path(config.ffprobe.as_deref(), &ffmpeg_path)?;
+        let tool_identity = if config.cache_enabled {
+            Some(ToolIdentity {
+                ffmpeg: tool_checksum(&ffmpeg_path)?,
+                ffprobe: ffprobe_path.as_deref().map(tool_checksum).transpose()?,
+            })
+        } else {
+            None
+        };
+        let processing_config = ffmpeg::ProcessingConfig {
+            ffmpeg_path,
+            ffprobe_path,
+            command_timeout: config.command_timeout,
+            process_limiter: ffmpeg::ProcessLimiter::new(config.max_ffmpeg_processes),
+        };
+        let input_directory = safe_io::InputDirectory::open(base_folder_path)?;
+        let processed_records: Vec<_> = audio_files
+            .into_par_iter()
+            .map(|path| {
+                let filename = path.file_name().unwrap_or_default().to_string_lossy();
+                bar.set_message(sanitize_for_terminal(&filename));
+
+                let record = process_one_file(
+                    &input_directory,
+                    &path,
+                    &processing_config,
+                    &cache_data,
+                    tool_identity.as_ref(),
+                )
+                .unwrap_or_else(|error| {
+                    let detail = format!("{error:#}");
+                    let code = if detail.contains("[E_FILE_CHANGED]") {
+                        "E_FILE_CHANGED"
+                    } else {
+                        "E_READ_FILE"
+                    };
+                    ProcessedRecord {
+                        metrics: failed_metrics(&path, code, detail),
+                        fingerprint: None,
+                    }
+                });
+                bar.inc(1);
+                (path, record)
+            })
+            .collect();
+
+        for (path, record) in processed_records {
+            cache_hits += usize::from(record.metrics.cache_hit);
+            succeeded += usize::from(record.metrics.extraction_complete());
+            if let Some((fingerprint, tools)) = record.fingerprint.zip(tool_identity.as_ref()) {
+                cache_changed |= cache_data.upsert(&path, fingerprint, tools, &record.metrics);
+            }
+            results.push(record.metrics);
         }
-        results.push(record.metrics);
     }
+    bar.finish_with_message("数据提取完成。");
     results.extend(walk_failures);
     let failed = total_files - succeeded;
     println!("缓存命中: {cache_hits}/{total_files}");
@@ -354,31 +361,46 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
     };
     drop(cache_data);
 
-    let json_output_path = base_folder_path.join("analysis_data.json");
-    safe_io::atomic_write(&json_output_path, config.safe_mode, |writer| {
-        serde_json::to_writer_pretty(writer, &results).context("序列化原始数据失败")
-    })?;
-    println!("原始数据已保存到: {}", json_output_path.display());
+    let report = workspace.begin_report()?;
+    let report_path = report.path();
+    safe_io::atomic_json(
+        &report_path.join("analysis_data.json"),
+        config.safe_mode,
+        &results,
+    )?;
 
     println!("正在进行质量评分分析...");
     let scorer = QualityScorer::with_profile(config.scoring_profile);
     let quality_analyses = scorer.analyze_files(results);
     let report_generator = ReportGenerator::new(config.safe_mode);
 
-    let csv_output_path = base_folder_path.join("audio_quality_report.csv");
+    let csv_output_path = report_path.join("audio_quality_report.csv");
     report_generator.generate_csv_report(&quality_analyses, &csv_output_path)?;
     report_generator.display_summary(&quality_analyses);
 
     if config.emit_jsonl {
-        let jsonl_path = base_folder_path.join("audio_quality_report.jsonl");
+        let jsonl_path = report_path.join("audio_quality_report.jsonl");
         report_generator.generate_jsonl_report(&quality_analyses, &jsonl_path)?;
     }
 
     if config.emit_sarif {
-        let sarif_path = base_folder_path.join("audio_quality_report.sarif.json");
+        let sarif_path = report_path.join("audio_quality_report.sarif.json");
         report_generator.generate_sarif_report(&quality_analyses, &sarif_path)?;
     }
 
+    let published = workspace.publish(report, |directory| {
+        serde_json::json!({
+            "directory": directory,
+            "profile": config.scoring_profile.as_str(),
+            "discovered": total_files,
+            "succeeded": succeeded,
+            "failed": failed,
+            "walkFailures": walk_failure_count,
+            "jsonl": config.emit_jsonl,
+            "sarif": config.emit_sarif,
+        })
+    })?;
+    println!("报告已发布到: {:?}", published);
     println!(
         "\n分析结束时间: {}",
         Local::now().format("%Y-%m-%d %H:%M:%S")
@@ -396,6 +418,7 @@ fn run_analysis(base_folder_path: &Path, config: &AppConfig) -> Result<()> {
 fn failed_metrics(path: &Path, code: &str, detail: String) -> FileMetrics {
     FileMetrics {
         file_path: path.to_string_lossy().into_owned(),
+        file_uri: Some(safe_io::file_uri(path)),
         extraction_version: crate::analyzer::metrics::EXTRACTION_VERSION,
         error_codes: vec![code.to_owned()],
         scan_error: Some(detail),
@@ -404,34 +427,40 @@ fn failed_metrics(path: &Path, code: &str, detail: String) -> FileMetrics {
 }
 
 fn process_one_file(
+    input_directory: &safe_io::InputDirectory,
     path: &Path,
     processing_config: &ffmpeg::ProcessingConfig,
     cache: &AnalysisCache,
-    cache_enabled: bool,
+    tools: Option<&ToolIdentity>,
 ) -> Result<ProcessedRecord> {
-    let (fingerprint, metadata) = cache::fingerprint_file(path)?;
-    let mut metrics = if cache_enabled {
-        cache.lookup(path, &fingerprint).unwrap_or_default()
-    } else {
-        FileMetrics::default()
-    };
+    let start = Instant::now();
+    let file = input_directory
+        .open_file(path)
+        .with_context(|| format!("无法打开音频: {:?}", path))?;
+    let metadata = file.metadata()?;
+    let fingerprint = tools
+        .map(|_| cache::fingerprint_file(&file, path, &metadata))
+        .transpose()?;
+    let mut metrics = fingerprint
+        .as_ref()
+        .zip(tools)
+        .and_then(|(fingerprint, tools)| cache.lookup(path, fingerprint, tools))
+        .unwrap_or_default();
     metrics.file_path = path.to_string_lossy().into_owned();
-    if metrics.cache_hit {
-        metrics.processing_time_ms = 0;
-        return Ok(ProcessedRecord {
-            metrics,
-            fingerprint: None,
-        });
+    metrics.file_uri = Some(safe_io::file_uri(path));
+    metrics.file_size_bytes = metadata.len();
+    metrics.content_sha256 = fingerprint
+        .as_ref()
+        .map(|fingerprint| fingerprint.content_sha256.clone());
+    if !metrics.cache_hit {
+        ffmpeg::process_file(&file, processing_config, &mut metrics);
     }
-
-    metrics.file_size_bytes = fingerprint.file_size_bytes;
-    metrics.content_sha256 = Some(fingerprint.content_sha256.clone());
-    ffmpeg::process_file(path, processing_config, &mut metrics);
     cache::ensure_unchanged(path, &metadata)?;
+    metrics.processing_time_ms = start.elapsed().as_millis() as u64;
 
     Ok(ProcessedRecord {
         metrics,
-        fingerprint: cache_enabled.then_some(fingerprint),
+        fingerprint,
     })
 }
 
@@ -450,6 +479,8 @@ fn build_app_config(cli: &Cli) -> Result<AppConfig> {
         emit_jsonl: cli.jsonl,
         emit_sarif: cli.sarif,
         scoring_profile,
+        ffmpeg: cli.ffmpeg.clone(),
+        ffprobe: cli.ffprobe.clone(),
     })
 }
 

@@ -4,17 +4,15 @@ use serde_json::Value;
 use std::fs;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-fn tools() -> Option<(PathBuf, PathBuf)> {
-    match (which::which("ffmpeg"), which::which("ffprobe")) {
-        (Ok(ffmpeg), Ok(ffprobe)) => Some((ffmpeg, ffprobe)),
-        _ => {
-            eprintln!("跳过音频夹具测试：需要 ffmpeg 和 ffprobe");
-            None
-        }
-    }
+fn tools() -> (PathBuf, PathBuf) {
+    (
+        which::which("ffmpeg").expect("CLI audio fixtures require ffmpeg in PATH"),
+        which::which("ffprobe").expect("CLI audio fixtures require ffprobe in PATH"),
+    )
 }
 
 fn render(ffmpeg: &Path, args: &[&str], output_path: &Path) {
@@ -39,8 +37,16 @@ fn scan(directory: &Path, tool_path: Option<&Path>, args: &[&str]) -> Output {
     command.arg(directory).args(args).output().unwrap()
 }
 
+fn report_dir(directory: &Path) -> PathBuf {
+    let workspace = directory.join(".audio-quality");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(workspace.join("latest.json")).unwrap()).unwrap();
+    workspace.join(manifest["directory"].as_str().unwrap())
+}
+
 fn metrics(directory: &Path) -> Vec<Value> {
-    serde_json::from_slice(&fs::read(directory.join("analysis_data.json")).unwrap()).unwrap()
+    serde_json::from_slice(&fs::read(report_dir(directory).join("analysis_data.json")).unwrap())
+        .unwrap()
 }
 
 fn tone(ffmpeg: &Path, path: &Path) {
@@ -57,7 +63,7 @@ fn tone(ffmpeg: &Path, path: &Path) {
 
 #[test]
 fn all_metrics_use_the_first_track_even_with_louder_default_surround() {
-    let Some((ffmpeg, _)) = tools() else { return };
+    let (ffmpeg, _) = tools();
     let root = TempDir::new().unwrap();
     let stereo = root.path().join("first.wav");
     let multi = root.path().join("multi.m4a");
@@ -66,6 +72,8 @@ fn all_metrics_use_the_first_track_even_with_louder_default_surround() {
     render(
         &ffmpeg,
         &[
+            "-itsoffset",
+            "5",
             "-i",
             stereo.to_str().unwrap(),
             "-f",
@@ -115,9 +123,7 @@ fn all_metrics_use_the_first_track_even_with_louder_default_surround() {
 
 #[test]
 fn probe_timeout_is_reported_and_next_scan_fills_missing_metrics() {
-    let Some((ffmpeg, ffprobe)) = tools() else {
-        return;
-    };
+    let (ffmpeg, ffprobe) = tools();
     let root = TempDir::new().unwrap();
     let audio = root.path().join("first.wav");
     tone(&ffmpeg, &audio);
@@ -171,7 +177,7 @@ fn probe_timeout_is_reported_and_next_scan_fills_missing_metrics() {
     assert!(!retry_call.contains("ebur128"));
     assert!(!retry_call.contains("astats@overall"));
 
-    let cache = root.path().join(".audio_quality_cache.json");
+    let cache = root.path().join(".audio-quality/cache.json");
     let before = fs::metadata(&cache).unwrap();
     let third = scan(root.path(), Some(wrappers.path()), &[]);
     assert!(third.status.success(), "{third:?}");
@@ -202,7 +208,7 @@ fn probe_timeout_is_reported_and_next_scan_fills_missing_metrics() {
 
 #[test]
 fn scan_reports_discovered_files_and_walk_failures_before_nonzero_exit() {
-    let Some((ffmpeg, _)) = tools() else { return };
+    let (ffmpeg, _) = tools();
     let root = TempDir::new().unwrap();
     let audio = root.path().join("first.wav");
     tone(&ffmpeg, &audio);
@@ -254,13 +260,14 @@ fn scan_reports_discovered_files_and_walk_failures_before_nonzero_exit() {
             .any(|record| record["errorCodes"] == serde_json::json!(["E_WALK"])));
     }
 
-    let jsonl = fs::read_to_string(root.path().join("audio_quality_report.jsonl")).unwrap();
+    let jsonl =
+        fs::read_to_string(report_dir(root.path()).join("audio_quality_report.jsonl")).unwrap();
     assert_eq!(jsonl.lines().count(), records.len());
     assert!(jsonl
         .lines()
         .all(|line| line.matches("\"filePath\"").count() == 1));
     let sarif: Value = serde_json::from_slice(
-        &fs::read(root.path().join("audio_quality_report.sarif.json")).unwrap(),
+        &fs::read(report_dir(root.path()).join("audio_quality_report.sarif.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(
@@ -271,7 +278,7 @@ fn scan_reports_discovered_files_and_walk_failures_before_nonzero_exit() {
 
 #[test]
 fn silent_low_sample_rate_is_complete_and_cacheable() {
-    let Some((ffmpeg, _)) = tools() else { return };
+    let (ffmpeg, _) = tools();
     let root = TempDir::new().unwrap();
     render(
         &ffmpeg,
@@ -294,9 +301,283 @@ fn silent_low_sample_rate_is_complete_and_cacheable() {
     for stage in ["highpass16k", "highpass18k", "highpass20k"] {
         assert_eq!(data["extractionStages"][stage], "notApplicable");
     }
+    assert!(data["integratedLoudnessLufs"].is_null());
+    assert!(data["lra"].is_null());
     assert_eq!(data["spectrum"]["analyzedWindows"], 0);
+    assert!(data["spectrum"]["sampledWindows"].as_u64().unwrap() > 0);
     assert!(data["spectrum"]["relativeEnergyAbove16kDb"].is_null());
     let second = scan(root.path(), None, &[]);
     assert!(second.status.success(), "{second:?}");
     assert_eq!(metrics(root.path())[0]["cacheHit"], true);
+}
+
+#[test]
+fn near_threshold_true_peak_and_integer_rail_keep_measurement_precision() {
+    tools();
+    let root = TempDir::new().unwrap();
+    let values = (0..48_000).flat_map(|i| {
+        let angle = f64::from(i) * std::f64::consts::TAU / 48.0;
+        (1.003 * angle.sin()).to_le_bytes()
+    });
+    write_wav(
+        &root.path().join("peak.wav"),
+        3,
+        64,
+        48_000,
+        values.collect(),
+    );
+    let values = (0..48_000).flat_map(|i| {
+        let sample = if (4000..4004).contains(&i) {
+            i32::MAX - 1
+        } else {
+            0
+        };
+        sample.to_le_bytes()
+    });
+    write_wav(
+        &root.path().join("samples.wav"),
+        1,
+        32,
+        48_000,
+        values.collect(),
+    );
+
+    let output = scan(root.path(), None, &["--jsonl"]);
+    assert!(output.status.success(), "{output:?}");
+    let records = metrics(root.path());
+    let peak = records[0]["truePeakDbtp"].as_f64().unwrap();
+    assert!((0.01..0.05).contains(&peak), "{peak}");
+    assert_eq!(records[1]["spectrum"]["fullScalePlateauRuns"], 0);
+    let reports =
+        fs::read_to_string(report_dir(root.path()).join("audio_quality_report.jsonl")).unwrap();
+    let first: Value = serde_json::from_str(reports.lines().next().unwrap()).unwrap();
+    assert_eq!(first["truePeakRisk"], true);
+}
+
+#[test]
+fn short_and_below_gate_audio_have_no_integrated_loudness_or_score() {
+    tools();
+    let root = TempDir::new().unwrap();
+    for (name, frames, gain) in [("short.wav", 2400, 0.25), ("quiet.wav", 192000, 0.00001)] {
+        let samples = (0..frames).flat_map(|i| {
+            let angle = f64::from(i) * std::f64::consts::TAU / 48.0;
+            (gain * angle.sin()).to_le_bytes()
+        });
+        write_wav(&root.path().join(name), 3, 64, 48_000, samples.collect());
+    }
+
+    let output = scan(root.path(), None, &["--jsonl"]);
+    assert!(output.status.success(), "{output:?}");
+    let reports =
+        fs::read_to_string(report_dir(root.path()).join("audio_quality_report.jsonl")).unwrap();
+    for line in reports.lines() {
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert!(record["integratedLoudnessLufs"].is_null(), "{record}");
+        assert!(record["lra"].is_null(), "{record}");
+        assert!(record["质量分"].is_null(), "{record}");
+        assert!(record["confidence"].as_f64().unwrap() < 1.0);
+    }
+}
+
+fn write_wav(path: &Path, format: u16, bits: u16, rate: u32, samples: Vec<u8>) {
+    let length = u32::try_from(samples.len()).unwrap();
+    let mut bytes = Vec::new();
+    bytes.extend(b"RIFF");
+    bytes.extend((36 + length).to_le_bytes());
+    bytes.extend(b"WAVEfmt ");
+    bytes.extend(16u32.to_le_bytes());
+    bytes.extend(format.to_le_bytes());
+    bytes.extend(1u16.to_le_bytes());
+    bytes.extend(rate.to_le_bytes());
+    bytes.extend((rate * u32::from(bits / 8)).to_le_bytes());
+    bytes.extend((bits / 8).to_le_bytes());
+    bytes.extend(bits.to_le_bytes());
+    bytes.extend(b"data");
+    bytes.extend(length.to_le_bytes());
+    bytes.extend(samples);
+    fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn changing_sample_rate_is_never_cached_as_a_complete_measurement() {
+    let (ffmpeg, _) = tools();
+    let scratch = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap();
+    let mut chain = Vec::new();
+    for rate in [48000, 44100] {
+        let source = format!("anullsrc=r={rate}:cl=stereo:d=1");
+        let link = scratch.path().join(format!("{rate}.ogg"));
+        render(
+            &ffmpeg,
+            &["-f", "lavfi", "-i", &source, "-c:a", "flac", "-f", "ogg"],
+            &link,
+        );
+        chain.extend(fs::read(link).unwrap());
+    }
+    fs::write(root.path().join("chained.ogg"), chain).unwrap();
+
+    for _ in 0..2 {
+        let output = scan(root.path(), None, &[]);
+        assert!(!output.status.success(), "{output:?}");
+        let records = metrics(root.path());
+        let record = &records[0];
+        assert_eq!(record["cacheHit"], false);
+        assert!(record["peakAmplitudeDb"].is_null(), "{record}");
+        assert!(
+            record["errorCodes"].as_array().unwrap().iter().any(|code| {
+                matches!(
+                    code.as_str(),
+                    Some("E_AUDIO_FORMAT_CHANGED" | "E_EXEC_FAILED")
+                )
+            }),
+            "{record}"
+        );
+    }
+}
+
+#[test]
+fn reports_publish_in_isolated_batches_and_empty_runs_replace_latest() {
+    let (ffmpeg, _) = tools();
+    let root = TempDir::new().unwrap();
+    let audio = root.path().join("音频 # % take.wav");
+    let user_file = root.path().join("analysis_data.json");
+    fs::write(&user_file, "existing user data").unwrap();
+    tone(&ffmpeg, &audio);
+
+    let output = scan(root.path(), None, &["--jsonl", "--sarif"]);
+    assert!(output.status.success(), "{output:?}");
+    let first_report = report_dir(root.path());
+    let sarif: Value = serde_json::from_slice(
+        &fs::read(first_report.join("audio_quality_report.sarif.json")).unwrap(),
+    )
+    .unwrap();
+    let uri = sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]
+        ["artifactLocation"]["uri"]
+        .as_str()
+        .unwrap();
+    assert!(uri.starts_with("file:///"), "{uri}");
+    assert!(
+        uri.ends_with("%E9%9F%B3%E9%A2%91%20%23%20%25%20take.wav"),
+        "{uri}"
+    );
+
+    fs::remove_file(audio).unwrap();
+    let output = scan(root.path(), None, &["--profile", "archive"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(metrics(root.path()).is_empty());
+    let latest = report_dir(root.path());
+    assert_ne!(first_report, latest);
+    assert!(!latest.join("audio_quality_report.jsonl").exists());
+    assert!(!latest.join("audio_quality_report.sarif.json").exists());
+    let csv = fs::read_to_string(latest.join("audio_quality_report.csv")).unwrap();
+    assert_eq!(csv.lines().count(), 1);
+    assert!(csv.starts_with("质量分,"));
+    assert_eq!(fs::read_to_string(user_file).unwrap(), "existing user data");
+    let cache: Value =
+        serde_json::from_slice(&fs::read(root.path().join(".audio-quality/cache.json")).unwrap())
+            .unwrap();
+    assert!(cache["entries"].as_object().unwrap().is_empty());
+}
+
+#[test]
+fn concurrent_scans_publish_consistent_batches() {
+    let (ffmpeg, _) = tools();
+    let root = TempDir::new().unwrap();
+    tone(&ffmpeg, &root.path().join("track.wav"));
+    let scans: Vec<_> = ["archive", "broadcast"]
+        .into_iter()
+        .map(|profile| {
+            Command::new(env!("CARGO_BIN_EXE_AudioQuality-rs"))
+                .arg(root.path())
+                .args(["--profile", profile, "--jsonl"])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    for child in scans {
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    let workspace = root.path().join(".audio-quality");
+    let manifest: Value =
+        serde_json::from_slice(&fs::read(workspace.join("latest.json")).unwrap()).unwrap();
+    let current = report_dir(root.path());
+    let mut profiles = Vec::new();
+    for entry in fs::read_dir(&workspace).unwrap() {
+        let batch = entry.unwrap().path();
+        if !batch.is_dir() {
+            continue;
+        }
+        assert!(batch.join("analysis_data.json").is_file());
+        assert!(batch.join("audio_quality_report.csv").is_file());
+        let jsonl = fs::read_to_string(batch.join("audio_quality_report.jsonl")).unwrap();
+        let report: Value = serde_json::from_str(&jsonl).unwrap();
+        if batch == current {
+            assert_eq!(manifest["profile"], report["profile"]);
+        }
+        profiles.push(report["profile"].as_str().unwrap().to_owned());
+    }
+    profiles.sort();
+    assert_eq!(profiles, ["archive", "broadcast"]);
+}
+
+#[test]
+fn timed_command_with_inherited_pipes_is_bounded() {
+    let (ffmpeg, _) = tools();
+    let root = TempDir::new().unwrap();
+    tone(&ffmpeg, &root.path().join("track.wav"));
+    let wrappers = TempDir::new().unwrap();
+    symlink(ffmpeg, wrappers.path().join("ffmpeg")).unwrap();
+    let probe = wrappers.path().join("ffprobe");
+    fs::write(&probe, "#!/bin/sh\n/bin/sleep 8 &\nexit 0\n").unwrap();
+    fs::set_permissions(&probe, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let start = Instant::now();
+    let output = scan(
+        root.path(),
+        Some(wrappers.path()),
+        &["--ffmpeg-timeout-seconds", "2"],
+    );
+    assert!(start.elapsed() < Duration::from_secs(6), "{output:?}");
+    assert!(!output.status.success());
+    let record = &metrics(root.path())[0];
+    assert!(record["errorCodes"]
+        .as_array()
+        .unwrap()
+        .contains(&Value::from("E_TIMEOUT")));
+    assert!(record["stageFailures"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("超时"));
+}
+
+#[test]
+fn interactive_mode_exits_when_input_closes() {
+    use std::io::Write;
+
+    for input in [b"".as_slice(), b"1\n".as_slice()] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_AudioQuality-rs"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success());
+                break;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("interactive mode ignored EOF");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

@@ -7,7 +7,7 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const EXTRACTION_VERSION: u32 = 2;
+pub const EXTRACTION_VERSION: u32 = 3;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -51,15 +51,27 @@ impl ExtractionStages {
     }
 
     pub fn complete(&self) -> bool {
-        self.statuses().iter().all(|status| !status.needs_run())
+        [self.probe, self.loudness, self.sample_stats, self.spectrum]
+            .iter()
+            .all(|status| *status == StageStatus::Complete)
+            && [self.highpass_16k, self.highpass_18k, self.highpass_20k]
+                .iter()
+                .all(|status| !status.needs_run())
     }
 
     pub fn has_progress(&self) -> bool {
         self.statuses().contains(&StageStatus::Complete)
     }
+
+    pub fn incomplete_count(&self) -> usize {
+        self.statuses()
+            .iter()
+            .filter(|status| status.needs_run())
+            .count()
+    }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpectrumMetrics {
     /// FFT 带内能量与总能量之比，单位 dB。-200 表示低于报告下限。
@@ -69,8 +81,20 @@ pub struct SpectrumMetrics {
     /// 在足量分析窗口中重复出现的频谱断崖中心频率。
     pub cutoff_risk_hz: Option<u32>,
     pub analyzed_windows: u64,
+    #[serde(default)]
+    pub sampled_windows: u64,
+    #[serde(default)]
+    pub sampled_fraction: f64,
     /// 每声道连续至少三个相同满幅样本计一次。
     pub full_scale_plateau_runs: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StageFailure {
+    pub stage: String,
+    pub code: String,
+    pub detail: String,
 }
 
 /// `FileMetrics` 结构体是核心数据模型，用于存储从单个音频文件中提取的所有最终技术指标。
@@ -89,6 +113,9 @@ pub struct FileMetrics {
     /// `#[serde(rename = "filePath")]` 指定在 JSON 中此字段的名称应为 "filePath"。
     #[serde(rename = "filePath")]
     pub file_path: String,
+
+    #[serde(rename = "fileUri", default, skip_serializing_if = "Option::is_none")]
+    pub file_uri: Option<String>,
 
     /// 文件的大小，单位是字节 (bytes)。
     #[serde(rename = "fileSizeBytes")]
@@ -175,6 +202,13 @@ pub struct FileMetrics {
     #[serde(rename = "errorCodes", default)]
     pub error_codes: Vec<String>,
 
+    #[serde(
+        rename = "stageFailures",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub stage_failures: Vec<StageFailure>,
+
     #[serde(rename = "extractionVersion", default)]
     pub extraction_version: u32,
 
@@ -193,7 +227,7 @@ pub struct FileMetrics {
         default,
         skip_serializing_if = "Option::is_none"
     )]
-    pub positive_full_scale: Option<f32>,
+    pub positive_full_scale: Option<f64>,
 }
 
 impl FileMetrics {
@@ -201,5 +235,24 @@ impl FileMetrics {
         self.extraction_version == EXTRACTION_VERSION
             && self.extraction_stages.complete()
             && self.error_codes.is_empty()
+    }
+
+    pub fn stages_match_measurements(&self) -> bool {
+        let stages = &self.extraction_stages;
+        let done = StageStatus::Complete;
+        (stages.probe != done
+            || (self.sample_rate_hz.is_some_and(|rate| rate > 0)
+                && self
+                    .channels
+                    .is_some_and(|channels| (1..=64).contains(&channels))
+                && self.codec_name.is_some()
+                && self.positive_full_scale.is_some()))
+            && (stages.loudness == done) == self.true_peak_dbtp.is_some()
+            && (stages.sample_stats == done)
+                == (self.peak_amplitude_db.is_some() && self.overall_rms_db.is_some())
+            && (stages.highpass_16k == done) == self.rms_db_above_16k.is_some()
+            && (stages.highpass_18k == done) == self.rms_db_above_18k.is_some()
+            && (stages.highpass_20k == done) == self.rms_db_above_20k.is_some()
+            && (stages.spectrum == done) == self.spectrum.is_some()
     }
 }

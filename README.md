@@ -13,10 +13,12 @@ Rust 音频质量分析器，基于 FFmpeg/FFprobe 执行指标提取、质量�
   - 拒绝写入到符号链接路径（防止链接覆盖）
   - 外部命令超时保护
   - 外部命令并发限流
-- 增量缓存默认开启。每次核验 SHA-256，复用已完成的提取阶段，重试失败和待执行阶段
+- 增量缓存默认开启。核验文件内容和工具标识，复用已完成的提取阶段，重试失败和待执行阶段
 - 输出格式：CSV、JSON（默认），可选 JSONL、SARIF
 
 ## 快速开始
+
+需要 Rust 1.89 或更新版本，以及支持 `fd` 输入协议的 FFmpeg 和 FFprobe。可在 macOS 上用 `brew install ffmpeg` 安装工具对。
 
 ```bash
 cargo build --release
@@ -39,8 +41,9 @@ AudioQuality-rs [PATH] [OPTIONS]
 
 - `--ffmpeg-timeout-seconds <N>` 每个外部命令超时秒数（默认 `90`）
 - `--max-ffmpeg-processes <N>` 最大并发外部进程数（默认 CPU 核心数）
-- `--unsafe-mode` 关闭安全模式（不推荐）
-- `--no-cache` 关闭增量缓存
+- `--ffmpeg <EXECUTABLE>` 和 `--ffprobe <EXECUTABLE>` 显式指定工具路径
+- `--unsafe-mode` 放宽单文件报告路径检查（不推荐）
+- `--no-cache` 跳过增量缓存和音频文件 SHA-256 核验
 - `--jsonl` 额外生成 `audio_quality_report.jsonl`
 - `--sarif` 额外生成 `audio_quality_report.sarif.json`
 - `--profile <pop|broadcast|archive>` 评分档案（默认 `pop`，面向 A-pop/J-pop/K-pop）
@@ -48,16 +51,19 @@ AudioQuality-rs [PATH] [OPTIONS]
 
 ## 输出文件
 
-默认输出（写入目标目录）：
+报告工作区位于目标目录的 `.audio-quality/`。读取 `latest.json` 的 `directory` 字段可定位本次扫描的完整报告目录。旧批次保留在各自目录中。
+
+每个批次默认包含以下报告。
 
 - `audio_quality_report.csv`
 - `analysis_data.json`
-- `.audio_quality_cache.json`（缓存开启时）
 
 可选输出：
 
 - `audio_quality_report.jsonl`（使用 `--jsonl`）
 - `audio_quality_report.sarif.json`（使用 `--sarif`）
+
+增量缓存保存在 `.audio-quality/cache.json`。旧版写在目标目录根部的报告和缓存不会被覆盖或导入。
 
 ## 评分说明（实现版）
 
@@ -69,6 +75,7 @@ AudioQuality-rs [PATH] [OPTIONS]
 - 默认 `pop` 档案以流媒体音乐为目标（A-pop/J-pop/K-pop），可切换 `broadcast/archive`
 - 三个档案的 LRA 动态分在所有分段边界连续。低动态最高 89 分
 - 频谱断崖作为复核提示独立报告
+- 提取失败或缺少有效响度窗口时，分数留空，报告仍保留已测量的指标
 
 批量扫描汇总发现、成功、失败及遍历失败数。有失败时生成报告后返回非零退出码。详见 [评分逻辑](docs/SCORING_LOGIC.md)。
 
@@ -80,4 +87,4 @@ cargo clippy --all-targets --all-features
 cargo test
 ```
 
-使用 PATH 中的 `ffmpeg` 和 `ffprobe` 运行音频夹具测试。
+CLI 集成测试需要 PATH 中的 `ffmpeg` 和 `ffprobe`。仅运行不依赖外部工具的单元测试可用 `cargo test --bin AudioQuality-rs`。

@@ -1,12 +1,47 @@
 use anyhow::{Context, Result};
 use csv::WriterBuilder;
-use serde::Serialize;
+use serde::{ser::SerializeSeq, Serialize};
 use serde_json::json;
 use std::io::Write;
 use std::path::Path;
 
 use super::safe_io;
-use super::scoring::QualityAnalysis;
+use super::scoring::{QualityAnalysis, QualityStatus};
+
+const CSV_HEADERS: &[&str] = &[
+    "质量分",
+    "状态",
+    "评分档案",
+    "置信度",
+    "文件路径",
+    "备注",
+    "响度范围(LRA)",
+    "峰值电平(dB)",
+    "整体RMS(dB)",
+    "16kHz以上RMS(dB)",
+    "18kHz以上RMS(dB)",
+    "20kHz以上RMS(dB)",
+    "综合响度(LUFS)",
+    "真峰值(dBTP)",
+    "采样率(Hz)",
+    "码率(kbps)",
+    "声道数",
+    "编码器",
+    "容器格式",
+    "时长(秒)",
+    "缓存命中",
+    "超交付真峰值阈值",
+    "真峰值风险",
+    "满幅平顶次数",
+    "频谱断崖风险(Hz)",
+    "16kHz以上相对能量(dB)",
+    "18kHz以上相对能量(dB)",
+    "20kHz以上相对能量(dB)",
+    "错误码",
+    "扫描错误",
+    "文件大小(字节)",
+    "处理时间(毫秒)",
+];
 
 pub struct ReportGenerator {
     safe_mode: bool,
@@ -24,7 +59,10 @@ impl ReportGenerator {
     ) -> Result<()> {
         let sorted = sorted_analyses(analyses);
         safe_io::atomic_write(output_path.as_ref(), self.safe_mode, |output| {
-            let mut writer = WriterBuilder::new().has_headers(true).from_writer(output);
+            let mut writer = WriterBuilder::new().has_headers(false).from_writer(output);
+            writer
+                .write_record(CSV_HEADERS)
+                .context("写入 CSV 表头失败")?;
             for analysis in sorted {
                 writer
                     .serialize(CsvRecord::from_analysis(analysis))
@@ -32,7 +70,6 @@ impl ReportGenerator {
             }
             writer.flush().context("刷新CSV缓冲失败")
         })?;
-        println!("✅ CSV报告已保存到: {}", output_path.as_ref().display());
         Ok(())
     }
 
@@ -48,7 +85,6 @@ impl ReportGenerator {
             }
             Ok(())
         })?;
-        println!("✅ JSONL报告已保存到: {}", output_path.as_ref().display());
         Ok(())
     }
 
@@ -57,49 +93,32 @@ impl ReportGenerator {
         analyses: &[QualityAnalysis],
         output_path: P,
     ) -> Result<()> {
-        let results: Vec<_> = analyses
-            .iter()
-            .map(|analysis| {
-                json!({
-                    "ruleId": format!("audioquality/{}", analysis.status),
-                    "level": map_sarif_level(analysis.quality_score),
-                    "message": { "text": format!("{} | 分数: {} | {}", analysis.status, analysis.quality_score, analysis.notes) },
-                    "properties": {
-                        "errorCodes": analysis.metrics.error_codes,
-                        "scanError": analysis.metrics.scan_error,
-                        "peakDeliveryExceeded": analysis.peak_findings.peak_delivery_exceeded,
-                        "truePeakRisk": analysis.peak_findings.true_peak_risk,
-                        "waveformClippingEvidence": analysis.peak_findings.waveform_clipping_evidence,
-                    },
-                    "locations": [{
-                        "physicalLocation": {
-                            "artifactLocation": {
-                                "uri": analysis.metrics.file_path
-                            }
-                        }
-                    }],
-                })
-            })
-            .collect();
+        #[derive(Serialize)]
+        struct Log<'a> {
+            #[serde(rename = "$schema")]
+            schema: &'static str,
+            version: &'static str,
+            runs: [Run<'a>; 1],
+        }
 
-        let sarif = json!({
-            "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
-            "version": "2.1.0",
-            "runs": [{
-                "tool": {
-                    "driver": {
-                        "name": "AudioQuality-rs",
-                        "informationUri": "https://example.invalid/audioquality-rs",
-                    }
-                },
-                "results": results
-            }]
-        });
+        #[derive(Serialize)]
+        struct Run<'a> {
+            tool: serde_json::Value,
+            results: SarifResults<'a>,
+        }
 
-        let content = serde_json::to_string_pretty(&sarif).context("序列化SARIF失败")?;
-        safe_io::atomic_write_string(output_path.as_ref(), &content, self.safe_mode)?;
-        println!("✅ SARIF报告已保存到: {}", output_path.as_ref().display());
-        Ok(())
+        let log = Log {
+            schema: "https://json.schemastore.org/sarif-2.1.0.json",
+            version: "2.1.0",
+            runs: [Run {
+                tool: json!({ "driver": {
+                    "name": "AudioQuality-rs",
+                    "informationUri": "https://github.com/Freedom18946/AudioQuality-rs",
+                }}),
+                results: SarifResults(analyses),
+            }],
+        };
+        safe_io::atomic_json(output_path.as_ref(), self.safe_mode, &log)
     }
 
     pub fn display_summary(&self, analyses: &[QualityAnalysis]) {
@@ -131,12 +150,18 @@ impl ReportGenerator {
     }
 
     fn display_top_rankings(&self, analyses: &[QualityAnalysis], top_n: usize) {
-        let sorted_analyses = sorted_analyses(analyses);
-
-        let display_count = top_n.min(sorted_analyses.len());
+        let ranked: Vec<_> = sorted_analyses(analyses)
+            .into_iter()
+            .filter_map(|analysis| analysis.quality_score.map(|score| (analysis, score)))
+            .take(top_n)
+            .collect();
+        let display_count = ranked.len();
+        if display_count == 0 {
+            return;
+        }
         println!("\n🏆 质量排名前 {display_count} 的文件:");
 
-        for (i, analysis) in sorted_analyses.iter().take(display_count).enumerate() {
+        for (i, (analysis, score)) in ranked.into_iter().enumerate() {
             let filename = Path::new(&analysis.metrics.file_path)
                 .file_name()
                 .and_then(|name| name.to_str())
@@ -146,7 +171,7 @@ impl ReportGenerator {
             println!(
                 " {}. [分数: {}] [状态: {}] {}",
                 i + 1,
-                analysis.quality_score,
+                score,
                 analysis.status,
                 filename
             );
@@ -154,19 +179,23 @@ impl ReportGenerator {
     }
 
     fn display_statistics(&self, analyses: &[QualityAnalysis]) {
-        let scores: Vec<i32> = analyses.iter().map(|a| a.quality_score).collect();
-
-        if !scores.is_empty() {
-            let total_files = analyses.len();
-            let avg_score = scores.iter().sum::<i32>() as f64 / total_files as f64;
-            let max_score = scores.iter().copied().max().unwrap_or(0);
-            let min_score = scores.iter().copied().min().unwrap_or(0);
-
-            println!("\n📊 分数统计:");
-            println!(" - 总文件数: {total_files}");
-            println!(" - 平均分数: {avg_score:.1}");
-            println!(" - 最高分数: {max_score}");
-            println!(" - 最低分数: {min_score}");
+        let (count, total, minimum, maximum) =
+            analyses.iter().filter_map(|a| a.quality_score).fold(
+                (0_u64, 0_u64, i32::MAX, i32::MIN),
+                |(count, total, min, max), score| {
+                    (
+                        count + 1,
+                        total + score as u64,
+                        min.min(score),
+                        max.max(score),
+                    )
+                },
+            );
+        if count != 0 {
+            println!("\n📊 评分统计（有效评分 {count} / {}）", analyses.len());
+            println!(" - 平均分数: {:.1}", total as f64 / count as f64);
+            println!(" - 最高分数: {maximum}");
+            println!(" - 最低分数: {minimum}");
         }
     }
 }
@@ -179,69 +208,37 @@ impl Default for ReportGenerator {
 
 #[derive(Debug, Serialize)]
 struct CsvRecord {
-    #[serde(rename = "质量分")]
-    quality_score: i32,
-    #[serde(rename = "状态")]
+    quality_score: Option<i32>,
     status: String,
-    #[serde(rename = "评分档案")]
     profile: String,
-    #[serde(rename = "置信度")]
     confidence: f64,
-    #[serde(rename = "文件路径")]
     file_path: String,
-    #[serde(rename = "备注")]
     notes: String,
-    #[serde(rename = "响度范围(LRA)")]
     lra: Option<f64>,
-    #[serde(rename = "峰值电平(dB)")]
     peak_amplitude_db: Option<f64>,
-    #[serde(rename = "整体RMS(dB)")]
     overall_rms_db: Option<f64>,
-    #[serde(rename = "16kHz以上RMS(dB)")]
     rms_db_above_16k: Option<f64>,
-    #[serde(rename = "18kHz以上RMS(dB)")]
     rms_db_above_18k: Option<f64>,
-    #[serde(rename = "20kHz以上RMS(dB)")]
     rms_db_above_20k: Option<f64>,
-    #[serde(rename = "综合响度(LUFS)")]
     integrated_loudness_lufs: Option<f64>,
-    #[serde(rename = "真峰值(dBTP)")]
     true_peak_dbtp: Option<f64>,
-    #[serde(rename = "采样率(Hz)")]
     sample_rate_hz: Option<u32>,
-    #[serde(rename = "码率(kbps)")]
     bitrate_kbps: Option<u32>,
-    #[serde(rename = "声道数")]
     channels: Option<u32>,
-    #[serde(rename = "编码器")]
     codec_name: Option<String>,
-    #[serde(rename = "容器格式")]
     container_format: Option<String>,
-    #[serde(rename = "时长(秒)")]
     duration_seconds: Option<f64>,
-    #[serde(rename = "缓存命中")]
     cache_hit: bool,
-    #[serde(rename = "超交付真峰值阈值")]
     peak_delivery_exceeded: bool,
-    #[serde(rename = "真峰值风险")]
     true_peak_risk: bool,
-    #[serde(rename = "满幅平顶次数")]
     full_scale_plateau_runs: Option<u64>,
-    #[serde(rename = "频谱断崖风险(Hz)")]
     cutoff_risk_hz: Option<u32>,
-    #[serde(rename = "16kHz以上相对能量(dB)")]
     relative_energy_above_16k_db: Option<f64>,
-    #[serde(rename = "18kHz以上相对能量(dB)")]
     relative_energy_above_18k_db: Option<f64>,
-    #[serde(rename = "20kHz以上相对能量(dB)")]
     relative_energy_above_20k_db: Option<f64>,
-    #[serde(rename = "错误码")]
     error_codes: String,
-    #[serde(rename = "扫描错误")]
     scan_error: Option<String>,
-    #[serde(rename = "文件大小(字节)")]
     file_size_bytes: u64,
-    #[serde(rename = "处理时间(毫秒)")]
     processing_time_ms: u64,
 }
 
@@ -296,13 +293,49 @@ fn sorted_analyses(analyses: &[QualityAnalysis]) -> Vec<&QualityAnalysis> {
     sorted
 }
 
-fn map_sarif_level(score: i32) -> &'static str {
-    if score >= 90 {
-        "note"
-    } else if score >= 70 {
-        "warning"
-    } else {
-        "error"
+struct SarifResults<'a>(&'a [QualityAnalysis]);
+
+impl Serialize for SarifResults<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut results = serializer.serialize_seq(Some(self.0.len()))?;
+        for analysis in self.0 {
+            let (rule, kind, level) = match analysis.status {
+                QualityStatus::Good => ("quality", "pass", "none"),
+                QualityStatus::Incomplete => ("extraction", "fail", "error"),
+                QualityStatus::InsufficientAudio => ("loudness-coverage", "notApplicable", "none"),
+                QualityStatus::Clipped => ("waveform-clipping", "fail", "warning"),
+                QualityStatus::PeakDeliveryExceeded => ("peak-delivery", "fail", "warning"),
+                QualityStatus::TruePeakRisk => ("true-peak", "fail", "warning"),
+                QualityStatus::LoudnessOffTarget => ("loudness-target", "fail", "warning"),
+                QualityStatus::SeverelyCompressed | QualityStatus::LowDynamic => {
+                    ("loudness-range", "review", "none")
+                }
+                QualityStatus::LowBitrate => ("bitrate", "review", "none"),
+                QualityStatus::LowSampleRate => ("sample-rate", "review", "none"),
+                QualityStatus::Mono => ("channel-count", "review", "none"),
+            };
+            let mut value = json!({
+                "ruleId": format!("audioquality/{rule}"),
+                "kind": kind,
+                "level": level,
+                "message": { "text": format!("{} | {}", analysis.status, analysis.notes) },
+                "properties": {
+                    "qualityScore": analysis.quality_score,
+                    "errorCodes": analysis.metrics.error_codes,
+                    "stageFailures": analysis.metrics.stage_failures,
+                    "scanError": analysis.metrics.scan_error,
+                    "peakDeliveryExceeded": analysis.peak_findings.peak_delivery_exceeded,
+                    "truePeakRisk": analysis.peak_findings.true_peak_risk,
+                    "waveformClippingEvidence": analysis.peak_findings.waveform_clipping_evidence,
+                },
+            });
+            if let Some(uri) = &analysis.metrics.file_uri {
+                value["locations"] =
+                    json!([{ "physicalLocation": { "artifactLocation": { "uri": uri } } }]);
+            }
+            results.serialize_element(&value)?;
+        }
+        results.end()
     }
 }
 
@@ -348,7 +381,7 @@ mod tests {
         };
 
         QualityAnalysis {
-            quality_score: 85,
+            quality_score: Some(85),
             status: QualityStatus::Good,
             notes: "未发现明显的硬性技术问题。".to_string(),
             profile: "pop".to_string(),
@@ -372,7 +405,7 @@ mod tests {
         let analysis = create_test_analysis();
         let csv_record = CsvRecord::from_analysis(&analysis);
 
-        assert_eq!(csv_record.quality_score, 85);
+        assert_eq!(csv_record.quality_score, Some(85));
         assert_eq!(csv_record.status, "质量良好");
         assert_eq!(csv_record.file_path, "test.flac");
         assert_eq!(csv_record.lra, Some(8.5));

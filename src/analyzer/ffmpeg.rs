@@ -2,14 +2,16 @@ use anyhow::{anyhow, Context, Result};
 use lazy_static::lazy_static;
 use regex::Regex;
 use serde_json::Value;
-use std::io::{self, Read};
+use std::collections::VecDeque;
+use std::fs::File;
+use std::io::{self, BufRead, BufReader, Read, Seek};
 use std::path::{Path, PathBuf};
-use std::process::{ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::metrics::{FileMetrics, StageStatus, EXTRACTION_VERSION};
+use super::metrics::{FileMetrics, StageFailure, StageStatus, EXTRACTION_VERSION};
 use super::spectrum;
 
 #[derive(Debug, Clone)]
@@ -70,94 +72,243 @@ const SILENCE_DB: f64 = -200.0;
 
 struct CommandOutput<T> {
     stdout: io::Result<T>,
-    stderr: String,
+    stderr: FilterLog,
+}
+
+struct CommandPipe<R> {
+    pipe: R,
+    #[cfg(unix)]
+    start: Instant,
+    #[cfg(unix)]
+    timeout: Duration,
+}
+
+impl<R> CommandPipe<R> {
+    fn new(pipe: R, start: Instant, timeout: Duration) -> Self {
+        #[cfg(not(unix))]
+        let _ = (start, timeout);
+        Self {
+            pipe,
+            #[cfg(unix)]
+            start,
+            #[cfg(unix)]
+            timeout,
+        }
+    }
+}
+
+#[cfg(unix)]
+impl<R: Read + std::os::fd::AsRawFd> Read for CommandPipe<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        let mut descriptor = libc::pollfd {
+            fd: self.pipe.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            let remaining = self.timeout.saturating_sub(self.start.elapsed());
+            if remaining.is_zero() {
+                return Err(io::Error::from(io::ErrorKind::TimedOut));
+            }
+            let milliseconds = remaining.as_millis().clamp(1, i32::MAX as u128) as i32;
+            // Poll one owned pipe descriptor, with this thread as its only reader.
+            match unsafe { libc::poll(&mut descriptor, 1, milliseconds) } {
+                ready if ready > 0 => return self.pipe.read(bytes),
+                0 => {}
+                _ => {
+                    let error = io::Error::last_os_error();
+                    if error.kind() != io::ErrorKind::Interrupted {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl<R: Read> Read for CommandPipe<R> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        self.pipe.read(bytes)
+    }
 }
 
 lazy_static! {
-    static ref EBUR128_LRA: Regex = Regex::new(r"(?m)^\s*LRA:\s*([\d.+-]+)\s*LU\s*$").unwrap();
-    static ref EBUR128_I: Regex = Regex::new(r"(?m)^\s*I:\s*([\d.+-]+)\s*LUFS\s*$").unwrap();
-    static ref EBUR128_TP: Regex =
-        Regex::new(r"(?m)^\s*Peak:\s*([\d.+-]+|-inf)\s*dBFS\s*$").unwrap();
     static ref ERROR_CODE: Regex = Regex::new(r"\[(E_[A-Z0-9_]+)\]").unwrap();
 }
 
-fn read_stderr(mut reader: impl Read) -> io::Result<String> {
-    let mut tail = Vec::new();
-    let mut chunk = [0; 8192];
+#[derive(Default)]
+struct FilterLog {
+    tail: String,
+    format: Option<String>,
+    sample_rate: u32,
+    channels: u32,
+    frames: u64,
+    format_changed: bool,
+    momentary_blocks: u64,
+    short_term_blocks: u64,
+    integrated: Option<f64>,
+    range: Option<f64>,
+}
+
+impl FilterLog {
+    fn observe(&mut self, line: &str) {
+        if let Some(fields) = filter_message(line, "[ashowinfo@input") {
+            if let Some((_, rest)) = fields.split_once(" fmt:") {
+                if let Some((format, counts)) = rest.split_once(" nb_samples:") {
+                    if self.format.as_deref().is_some_and(|value| value != format) {
+                        self.format_changed = true;
+                    }
+                    if self.format.is_none() {
+                        self.format = Some(format.to_owned());
+                        self.sample_rate = number_after(format, " rate:").unwrap_or_default();
+                        self.channels = number_after(format, " channels:").unwrap_or_default();
+                    }
+                    self.frames += counts
+                        .split_whitespace()
+                        .next()
+                        .and_then(|count| count.parse::<u64>().ok())
+                        .unwrap_or(0);
+                }
+            }
+        }
+        if let Some((key, value)) =
+            filter_message(line, "[ametadata@r128").and_then(|message| message.split_once('='))
+        {
+            let value = parse_db(value);
+            match key {
+                "lavfi.r128.M" => {
+                    self.momentary_blocks += u64::from(value.is_some_and(|db| db >= -70.0))
+                }
+                "lavfi.r128.S" => {
+                    self.short_term_blocks += u64::from(value.is_some_and(|db| db >= -70.0))
+                }
+                "lavfi.r128.I" => self.integrated = value,
+                "lavfi.r128.LRA" => self.range = value,
+                _ => {}
+            }
+        }
+    }
+}
+
+fn number_after(line: &str, label: &str) -> Option<u32> {
+    line.split_once(label)?
+        .1
+        .split_whitespace()
+        .next()?
+        .parse()
+        .ok()
+}
+
+fn read_stderr(reader: impl Read) -> io::Result<FilterLog> {
+    let mut reader = BufReader::new(reader);
+    let mut log = FilterLog::default();
+    let mut tail = VecDeque::with_capacity(STDERR_LIMIT);
+    let mut line = Vec::new();
+    let mut continued = false;
     loop {
-        let n = reader.read(&mut chunk)?;
+        line.clear();
+        let n = (&mut reader)
+            .take(STDERR_LIMIT as u64)
+            .read_until(b'\n', &mut line)?;
         if n == 0 {
             break;
         }
+        if !continued && (n < STDERR_LIMIT || line.ends_with(b"\n")) {
+            log.observe(&String::from_utf8_lossy(&line));
+        }
+        continued = n == STDERR_LIMIT && !line.ends_with(b"\n");
         let excess = (tail.len() + n).saturating_sub(STDERR_LIMIT);
         tail.drain(..excess);
-        tail.extend_from_slice(&chunk[..n]);
+        tail.extend(&line);
     }
-    Ok(String::from_utf8_lossy(&tail).into_owned())
+    log.tail = String::from_utf8_lossy(tail.make_contiguous()).into_owned();
+    Ok(log)
 }
 
 fn run_command<T: Send + 'static>(
     mut command: Command,
     config: &ProcessingConfig,
-    read_stdout: impl FnOnce(ChildStdout) -> io::Result<T> + Send + 'static,
+    read_stdout: impl FnOnce(CommandPipe<ChildStdout>) -> io::Result<T> + Send + 'static,
 ) -> Result<CommandOutput<T>> {
     let _permit = config.process_limiter.acquire();
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = command.spawn().context("[E_EXEC_SPAWN] 启动外部命令失败")?;
-    let stdout = child.stdout.take().expect("stdout configured as pipe");
-    let stderr = child.stderr.take().expect("stderr configured as pipe");
-    let stdout_thread = thread::spawn(move || read_stdout(stdout));
-    let stderr_thread = thread::spawn(move || read_stderr(stderr));
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) if start.elapsed() < config.command_timeout => {
-                thread::sleep(Duration::from_millis(5));
-            }
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break match result {
-                    Err(err) => Err(err).context("[E_EXEC_WAIT] 等待子进程失败"),
-                    _ => Err(anyhow!(
-                        "[E_TIMEOUT] 外部命令执行超时 (>{}s)",
-                        config.command_timeout.as_secs()
-                    )),
-                };
-            }
-        }
-    };
-
-    let stdout = stdout_thread
-        .join()
-        .map_err(|_| anyhow!("[E_EXEC_STDOUT] 读取 stdout 线程崩溃"))?;
-    let stderr = stderr_thread
-        .join()
-        .map_err(|_| anyhow!("[E_EXEC_STDERR] 读取 stderr 线程崩溃"))?
-        .context("[E_EXEC_STDERR] 读取 stderr 失败")?;
-
-    let status = status?;
-    if !status.success() {
-        let preview: String = stderr
-            .chars()
-            .rev()
-            .take(500)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        return Err(anyhow!(
-            "[E_EXEC_FAILED] 命令执行失败 ({status}): {preview}"
-        ));
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
     }
 
+    let start = Instant::now();
+    let timeout = config.command_timeout;
+    let mut child = command.spawn().context("[E_EXEC_SPAWN] 启动外部命令失败")?;
+    let stdout = CommandPipe::new(
+        child.stdout.take().expect("stdout configured as pipe"),
+        start,
+        timeout,
+    );
+    let stderr = CommandPipe::new(
+        child.stderr.take().expect("stderr configured as pipe"),
+        start,
+        timeout,
+    );
+    let result = (|| {
+        let stdout_thread = thread::Builder::new().spawn(move || read_stdout(stdout))?;
+        let stderr_thread = thread::Builder::new().spawn(move || read_stderr(stderr))?;
+        while start.elapsed() < timeout {
+            // Reap the leader after its pipes close. Until then its PID still names our group.
+            if stdout_thread.is_finished() && stderr_thread.is_finished() {
+                if let Some(status) = child.try_wait().context("[E_EXEC_WAIT] 等待子进程失败")?
+                {
+                    return Ok((status, stdout_thread.join(), stderr_thread.join()));
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        Err(anyhow!(
+            "[E_TIMEOUT] 外部命令或管道超时 ({}s)",
+            timeout.as_secs()
+        ))
+    })();
+    let (status, stdout, stderr) = match result {
+        Ok(output) => output,
+        Err(error) => {
+            terminate_command(child);
+            return Err(error);
+        }
+    };
+    let stdout = stdout.map_err(|_| anyhow!("[E_EXEC_STDOUT] 读取 stdout 线程崩溃"))?;
+    let stderr = stderr
+        .map_err(|_| anyhow!("[E_EXEC_STDERR] 读取 stderr 线程崩溃"))?
+        .context("[E_EXEC_STDERR] 读取 stderr 失败")?;
+    if !status.success() {
+        let line = stderr.tail.trim_end();
+        let start = line
+            .char_indices()
+            .rev()
+            .nth(499)
+            .map_or(0, |(index, _)| index);
+        return Err(anyhow!(
+            "[E_EXEC_FAILED] 命令执行失败 ({status}): {}",
+            &line[start..]
+        ));
+    }
     Ok(CommandOutput { stdout, stderr })
+}
+
+fn terminate_command(mut child: Child) {
+    #[cfg(unix)]
+    // The child was launched in its own process group, whose ID is the child PID.
+    unsafe {
+        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = thread::Builder::new().spawn(move || child.wait());
+    }
 }
 
 fn parse_db(text: &str) -> Option<f64> {
@@ -167,33 +318,51 @@ fn parse_db(text: &str) -> Option<f64> {
     }
 }
 
-fn summary_value(stderr: &str, regex: &Regex) -> Option<f64> {
-    parse_db(regex.captures_iter(stderr).last()?.get(1)?.as_str())
+fn filter_message<'a>(line: &'a str, filter: &str) -> Option<&'a str> {
+    Some(
+        line.strip_prefix(filter)?
+            .strip_prefix(" @ ")?
+            .split_once("] ")?
+            .1,
+    )
 }
 
 fn astats_value<'a>(stderr: &'a str, filter: &str, label: &str) -> Option<&'a str> {
-    stderr.lines().rev().find_map(|line| {
-        let detail = line.strip_prefix(filter)?.strip_prefix(" @ ")?;
-        detail.split_once("] ")?.1.strip_prefix(label)
-    })
+    stderr
+        .lines()
+        .rev()
+        .find_map(|line| filter_message(line, filter)?.strip_prefix(label))
 }
 
-fn run_probe(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics) -> Result<()> {
+fn file_input(program: &Path, file: &File) -> Result<Command> {
+    let mut input = file.try_clone()?;
+    input.rewind().context("[E_READ_FILE] 无法重置输入游标")?;
+    let mut command = Command::new(program);
+    command
+        .stdin(Stdio::from(input))
+        .env_remove("FFREPORT")
+        .env("AV_LOG_FORCE_NOCOLOR", "1");
+    Ok(command)
+}
+
+fn run_probe(file: &File, config: &ProcessingConfig, metrics: &mut FileMetrics) -> Result<()> {
     let ffprobe = config
         .ffprobe_path
         .as_ref()
         .ok_or_else(|| anyhow!("[E_FFPROBE_UNAVAILABLE] 未找到 ffprobe"))?;
-    let mut command = Command::new(ffprobe);
+    let mut command = file_input(ffprobe, file)?;
     command
         .args(["-v", "error", "-show_entries"])
-        .arg("stream=codec_type,codec_name,sample_rate,channels,bit_rate,duration,bits_per_sample,bits_per_raw_sample:stream_tags=DURATION:format=format_name,bit_rate,duration")
-        .args(["-of", "json"])
-        .arg(path);
+        .arg("stream=codec_type,codec_name,sample_rate,channels,bit_rate,duration,bits_per_sample,bits_per_raw_sample:format=format_name,bit_rate,duration")
+        .args(["-of", "json", "-protocol_whitelist", "fd", "-i", "fd:"]);
 
-    let output = run_command(command, config, |stdout| {
+    let output = run_command(command, config, |mut stdout| {
         let mut bytes = Vec::new();
-        stdout.take(PROBE_LIMIT + 1).read_to_end(&mut bytes)?;
+        (&mut stdout)
+            .take(PROBE_LIMIT + 1)
+            .read_to_end(&mut bytes)?;
         if bytes.len() as u64 > PROBE_LIMIT {
+            io::copy(&mut stdout, &mut io::sink())?;
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ffprobe 输出过长",
@@ -218,7 +387,7 @@ fn run_probe(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics) 
         .filter(|rate| *rate > 0)
         .ok_or_else(|| anyhow!("[E_PARSE_FFPROBE] 首轨缺少有效采样率"))?;
     let channels = parse_u32(&stream["channels"])
-        .filter(|channels| *channels > 0)
+        .filter(|channels| (1..=64).contains(channels))
         .ok_or_else(|| anyhow!("[E_PARSE_FFPROBE] 首轨缺少有效声道数"))?;
     let codec = stream["codec_name"]
         .as_str()
@@ -231,7 +400,7 @@ fn run_probe(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics) 
     let lossless_integer = matches!(codec, "flac" | "alac" | "ape" | "wavpack");
     let rail = bits
         .filter(|bits| (2..=32).contains(bits) && (integer_pcm || lossless_integer))
-        .map_or(1.0, |bits| 1.0 - 2.0_f32.powi(1 - bits as i32));
+        .map_or(1.0, |bits| 1.0 - 2.0_f64.powi(1 - bits as i32));
 
     metrics.sample_rate_hz = Some(sample_rate);
     metrics.channels = Some(channels);
@@ -245,19 +414,11 @@ fn run_probe(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics) 
                 .flatten()
         })
         .map(|bps| (bps as f64 / 1000.0).round() as u32);
-    metrics.duration_seconds = parse_duration(&stream["duration"])
-        .or_else(|| {
-            let mut parts = stream["tags"]["DURATION"].as_str()?.split(':');
-            let hours = parts.next()?.parse::<u32>().ok()?;
-            let minutes = parts.next()?.parse::<u32>().ok()?;
-            let seconds = parse_duration(&Value::String(parts.next()?.to_owned()))?;
-            Some(f64::from(hours) * 3600.0 + f64::from(minutes) * 60.0 + seconds)
-        })
-        .or_else(|| {
-            (streams.len() == 1)
-                .then(|| parse_duration(&format["duration"]))
-                .flatten()
-        });
+    metrics.duration_seconds = parse_duration(&stream["duration"]).or_else(|| {
+        (streams.len() == 1)
+            .then(|| parse_duration(&format["duration"]))
+            .flatten()
+    });
     Ok(())
 }
 
@@ -278,7 +439,8 @@ fn parse_duration(value: &Value) -> Option<f64> {
 fn record_stage<T>(
     result: Result<T>,
     stage: &mut StageStatus,
-    errors: &mut Vec<String>,
+    failures: &mut Vec<StageFailure>,
+    name: &str,
     fallback: &str,
 ) -> Option<T> {
     match result {
@@ -288,47 +450,108 @@ fn record_stage<T>(
         }
         Err(error) => {
             *stage = StageStatus::Failed;
-            errors.push(error_code(&error, fallback));
+            let detail = format!("{error:#}");
+            let code = ERROR_CODE
+                .captures(&error.to_string())
+                .and_then(|captures| captures.get(1))
+                .map_or_else(|| fallback.to_owned(), |code| code.as_str().to_owned());
+            failures.push(StageFailure {
+                stage: name.to_owned(),
+                code,
+                detail,
+            });
             None
         }
     }
 }
 
-fn error_code(error: &anyhow::Error, fallback: &str) -> String {
-    ERROR_CODE
-        .captures(&error.to_string())
-        .and_then(|captures| captures.get(1))
-        .map_or_else(|| fallback.to_owned(), |code| code.as_str().to_owned())
-}
-
-pub fn process_file(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics) {
-    let start = Instant::now();
+pub fn process_file(file: &File, config: &ProcessingConfig, metrics: &mut FileMetrics) {
     metrics.extraction_version = EXTRACTION_VERSION;
-    metrics.error_codes.clear();
+    metrics.stage_failures.clear();
     if metrics.extraction_stages.probe.needs_run() {
-        let result = run_probe(path, config, metrics);
+        let result = run_probe(file, config, metrics);
+        if result.is_ok()
+            && metrics.sample_rate_hz.is_some_and(|rate| rate > 48_000)
+            && metrics.extraction_stages.loudness == StageStatus::Complete
+        {
+            // A resumed high-rate input needs a peak measured at the higher oversampling rate.
+            metrics.extraction_stages.loudness = StageStatus::Pending;
+            metrics.lra = None;
+            metrics.integrated_loudness_lufs = None;
+            metrics.true_peak_dbtp = None;
+        }
         record_stage(
             result,
             &mut metrics.extraction_stages.probe,
-            &mut metrics.error_codes,
+            &mut metrics.stage_failures,
+            "probe",
             "E_FFPROBE",
         );
     }
-    run_filters(path, config, metrics);
+    if let Err(error) = run_filters(file, config, metrics) {
+        if error.to_string().starts_with("[E_AUDIO_FORMAT_CHANGED]") {
+            invalidate_decode(metrics);
+        }
+        let stages = &mut metrics.extraction_stages;
+        let failures = &mut metrics.stage_failures;
+        let mut affected = vec![
+            ("loudness", &mut stages.loudness),
+            ("sampleStats", &mut stages.sample_stats),
+        ];
+        if metrics.sample_rate_hz.is_some() {
+            affected.extend([
+                ("highpass16k", &mut stages.highpass_16k),
+                ("highpass18k", &mut stages.highpass_18k),
+                ("highpass20k", &mut stages.highpass_20k),
+                ("spectrum", &mut stages.spectrum),
+            ]);
+        }
+        for (name, stage) in affected {
+            if stage.needs_run() {
+                record_stage::<()>(Err(anyhow!("{error:#}")), stage, failures, name, "E_FFMPEG");
+            }
+        }
+    }
+    metrics.error_codes = metrics
+        .stage_failures
+        .iter()
+        .map(|failure| failure.code.clone())
+        .collect();
     metrics.error_codes.sort_unstable();
     metrics.error_codes.dedup();
-    metrics.processing_time_ms = start.elapsed().as_millis() as u64;
 }
 
-fn run_filters(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics) {
+fn invalidate_decode(metrics: &mut FileMetrics) {
+    let probe = metrics.extraction_stages.probe;
+    metrics.extraction_stages = super::metrics::ExtractionStages {
+        probe,
+        ..Default::default()
+    };
+    metrics.lra = None;
+    metrics.integrated_loudness_lufs = None;
+    metrics.true_peak_dbtp = None;
+    metrics.peak_amplitude_db = None;
+    metrics.overall_rms_db = None;
+    metrics.rms_db_above_16k = None;
+    metrics.rms_db_above_18k = None;
+    metrics.rms_db_above_20k = None;
+    metrics.spectrum = None;
+    metrics.duration_seconds = None;
+}
+
+fn run_filters(file: &File, config: &ProcessingConfig, metrics: &mut FileMetrics) -> Result<()> {
     let stages = &mut metrics.extraction_stages;
-    let errors = &mut metrics.error_codes;
+    let failures = &mut metrics.stage_failures;
     let mut branches = Vec::new();
     if stages.loudness.needs_run() {
-        branches.push("ebur128=peak=true:framelog=verbose".to_owned());
+        branches.push("ebur128=metadata=1:framelog=quiet,ametadata@r128=mode=print".to_owned());
+        let peak_rate = metrics
+            .sample_rate_hz
+            .map_or(192_000, |rate| rate.saturating_mul(4).max(192_000));
+        branches.push(format!("aformat=sample_fmts=dbl,aresample={peak_rate},astats@truepeak=measure_perchannel=none:measure_overall=Peak_level"));
     }
     if stages.sample_stats.needs_run() {
-        branches.push("astats@overall=measure_perchannel=none:measure_overall=Peak_level+RMS_level+Number_of_samples".to_owned());
+        branches.push("aformat=sample_fmts=dbl,astats@overall=measure_perchannel=none:measure_overall=Peak_level+RMS_level+Number_of_samples".to_owned());
     }
 
     let mut highpasses = [
@@ -345,7 +568,7 @@ fn run_filters(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics
                 **stage = StageStatus::NotApplicable;
             } else {
                 branches.push(format!(
-                    "highpass=f={},astats@high{khz}=measure_perchannel=none:measure_overall=RMS_level",
+                    "highpass=f={}:precision=f64,astats@high{khz}=measure_perchannel=none:measure_overall=RMS_level",
                     *khz * 1000
                 ));
             }
@@ -360,10 +583,10 @@ fn run_filters(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics
         branches.push("anull".to_owned());
     }
     if branches.is_empty() {
-        return;
+        return Ok(());
     }
 
-    let mut graph = "[0:a:0]".to_owned();
+    let mut graph = "[0:a:0]ashowinfo@input,".to_owned();
     if branches.len() == 1 {
         graph.push_str(&branches[0]);
         graph.push_str("[out]");
@@ -382,7 +605,7 @@ fn run_filters(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics
         }
     }
 
-    let mut command = Command::new(&config.ffmpeg_path);
+    let mut command = file_input(&config.ffmpeg_path, file)?;
     command
         .args([
             "-hide_banner",
@@ -391,14 +614,20 @@ fn run_filters(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics
             "-loglevel",
             "info",
             "-xerror",
+            "-filter_complex_threads",
+            "1",
+            "-threads",
+            "1",
+            "-protocol_whitelist",
+            "fd",
             "-i",
+            "fd:",
         ])
-        .arg(path)
         .arg("-filter_complex")
         .arg(graph)
-        .args(["-map", "[out]"]);
+        .args(["-map", "[out]", "-threads", "1"]);
     if pcm.is_some() {
-        command.args(["-c:a", "pcm_f32le", "-f", "f32le", "pipe:1"]);
+        command.args(["-c:a", "pcm_f64le", "-f", "f64le", "pipe:1"]);
     } else {
         command.args(["-f", "null", "-"]);
     }
@@ -410,79 +639,117 @@ fn run_filters(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics
         } else {
             io::copy(&mut stdout, &mut io::sink()).map(|_| None)
         }
-    });
-    let output = match output {
-        Ok(output) => output,
-        Err(error) => {
-            let affected = [&mut stages.loudness, &mut stages.sample_stats];
-            for stage in affected {
-                if stage.needs_run() {
-                    *stage = StageStatus::Failed;
-                }
-            }
-            if metrics.sample_rate_hz.is_some() {
-                for (_, stage, _) in &mut highpasses {
-                    if stage.needs_run() {
-                        **stage = StageStatus::Failed;
-                    }
-                }
-            }
-            if pcm.is_some() {
-                stages.spectrum = StageStatus::Failed;
-            }
-            errors.push(error_code(&error, "E_FFMPEG"));
-            return;
-        }
-    };
-    let stderr = &output.stderr;
+    })?;
+    let log = output.stderr;
+    anyhow::ensure!(
+        !log.format_changed
+            && !metrics
+                .sample_rate_hz
+                .is_some_and(|rate| log.sample_rate != 0 && log.sample_rate != rate)
+            && !metrics
+                .channels
+                .is_some_and(|channels| log.channels != 0 && log.channels != channels),
+        "[E_AUDIO_FORMAT_CHANGED] 首轨解码格式与探测结果不一致，或在解码期间发生变化"
+    );
+    anyhow::ensure!(
+        log.frames > 0 && log.sample_rate > 0,
+        "[E_NO_AUDIO_SAMPLES] 首轨无可测量样本"
+    );
+    let duration = log.frames as f64 / f64::from(log.sample_rate);
+    metrics.duration_seconds = Some(duration);
 
     if stages.loudness.needs_run() {
-        let result = summary_value(stderr, &EBUR128_LRA)
-            .zip(summary_value(stderr, &EBUR128_I))
-            .zip(summary_value(stderr, &EBUR128_TP))
-            .ok_or_else(|| anyhow!("无法完整解析 ebur128 输出"));
-        if let Some(((lra, lufs), peak)) =
-            record_stage(result, &mut stages.loudness, errors, "E_PARSE_EBUR128")
-        {
-            metrics.lra = Some(lra);
-            metrics.integrated_loudness_lufs = Some(lufs);
+        let result = (|| {
+            let peak = astats_value(&log.tail, "[astats@truepeak", "Peak level dB: ")
+                .and_then(parse_db)
+                .context("无法解析超采样真峰值")?;
+            anyhow::ensure!(
+                duration < 0.4 || log.integrated.is_some(),
+                "缺少 ebur128 响度元数据"
+            );
+            let integrated = log
+                .integrated
+                .filter(|_| duration >= 0.4 && log.momentary_blocks > 0);
+            let range = log
+                .range
+                .filter(|_| duration >= 3.1 && log.short_term_blocks >= 2);
+            Ok((peak, integrated, range))
+        })();
+        if let Some((peak, integrated, range)) = record_stage(
+            result,
+            &mut stages.loudness,
+            failures,
+            "loudness",
+            "E_PARSE_EBUR128",
+        ) {
+            metrics.lra = range;
+            metrics.integrated_loudness_lufs = integrated;
             metrics.true_peak_dbtp = Some(peak);
         }
     }
 
     if stages.sample_stats.needs_run() {
-        let result = astats_value(stderr, "[astats@overall", "Number of samples: ")
+        let result = astats_value(&log.tail, "[astats@overall", "Number of samples: ")
             .and_then(|value| value.trim().parse::<u64>().ok())
             .filter(|count| *count > 0)
             .and_then(|_| {
-                let peak = parse_db(astats_value(stderr, "[astats@overall", "Peak level dB: ")?)?;
-                let rms = parse_db(astats_value(stderr, "[astats@overall", "RMS level dB: ")?)?;
+                let peak = parse_db(astats_value(
+                    &log.tail,
+                    "[astats@overall",
+                    "Peak level dB: ",
+                )?)?;
+                let rms = parse_db(astats_value(
+                    &log.tail,
+                    "[astats@overall",
+                    "RMS level dB: ",
+                )?)?;
                 Some((peak, rms))
             })
             .ok_or_else(|| anyhow!("无法解析有效峰值/RMS"));
-        if let Some((peak, rms)) =
-            record_stage(result, &mut stages.sample_stats, errors, "E_PARSE_STATS")
-        {
+        if let Some((peak, rms)) = record_stage(
+            result,
+            &mut stages.sample_stats,
+            failures,
+            "sampleStats",
+            "E_PARSE_STATS",
+        ) {
             metrics.peak_amplitude_db = Some(peak);
             metrics.overall_rms_db = Some(rms);
         }
+    }
+
+    if let Some((peak, sample_peak)) = metrics.true_peak_dbtp.zip(metrics.peak_amplitude_db) {
+        metrics.true_peak_dbtp = Some(peak.max(sample_peak));
     }
 
     if metrics.sample_rate_hz.is_some() {
         for (khz, stage, metric) in highpasses {
             if stage.needs_run() {
                 let filter = format!("[astats@high{khz}");
-                let result = astats_value(stderr, &filter, "RMS level dB: ")
+                let result = astats_value(&log.tail, &filter, "RMS level dB: ")
                     .and_then(parse_db)
                     .ok_or_else(|| anyhow!("无法解析 {khz} kHz 高通 RMS"));
-                *metric = record_stage(result, stage, errors, &format!("E_PARSE_RMS{khz}K"));
+                *metric = record_stage(
+                    result,
+                    stage,
+                    failures,
+                    &format!("highpass{khz}k"),
+                    &format!("E_PARSE_RMS{khz}K"),
+                );
             }
         }
     }
     if pcm.is_some() {
         let result = output.stdout.context("无法分析 PCM 频谱或波形");
-        if let Some(spectrum) = record_stage(result, &mut stages.spectrum, errors, "E_SPECTRUM") {
+        if let Some(spectrum) = record_stage(
+            result,
+            &mut stages.spectrum,
+            failures,
+            "spectrum",
+            "E_SPECTRUM",
+        ) {
             metrics.spectrum = spectrum;
         }
     }
+    Ok(())
 }

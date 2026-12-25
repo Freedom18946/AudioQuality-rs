@@ -4,6 +4,7 @@ use rustfft::{num_complex::Complex, FftPlanner};
 
 use super::metrics::SpectrumMetrics;
 
+#[cfg(test)]
 const WINDOW_SIZE: usize = 4096;
 const CUTOFF_CANDIDATES: [u32; 21] = [
     12_000, 12_500, 13_000, 13_500, 14_000, 14_500, 15_000, 15_500, 16_000, 16_500, 17_000, 17_500,
@@ -15,39 +16,54 @@ pub fn analyze_pcm(
     reader: impl Read,
     sample_rate: u32,
     channels: u32,
-    positive_full_scale: f32,
+    positive_full_scale: f64,
 ) -> io::Result<SpectrumMetrics> {
+    if sample_rate == 0 || !(1..=64).contains(&channels) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "PCM 参数无效"));
+    }
     let mut reader = BufReader::with_capacity(64 * 1024, reader);
     let channels = channels as usize;
-    let mut frame = vec![0; channels * size_of::<f32>()];
+    let mut frame = vec![0; channels * size_of::<f64>()];
     let mut previous = vec![0.0; channels];
     let mut run_lengths = vec![0u8; channels];
     let mut plateau_runs = 0;
     let mut interval = 0;
+    let mut offset = 0;
     let mut frames_read = 0u64;
-    let stride = (sample_rate as usize / 4).max(WINDOW_SIZE);
-    let mut window = vec![vec![Complex::default(); WINDOW_SIZE]; channels];
-    let hann: Vec<_> = (0..WINDOW_SIZE)
-        .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / WINDOW_SIZE as f32).cos())
+    let window_size = (sample_rate as usize / 12)
+        .clamp(256, 32_768)
+        .next_power_of_two();
+    let stride = (sample_rate as usize / 4).max(window_size);
+    let mut window = vec![vec![Complex::default(); window_size]; channels];
+    let hann: Vec<_> = (0..window_size)
+        .map(|i| 0.5 - 0.5 * (std::f64::consts::TAU * i as f64 / window_size as f64).cos())
         .collect();
-    let fft = FftPlanner::new().plan_fft_forward(WINDOW_SIZE);
+    let fft = FftPlanner::new().plan_fft_forward(window_size);
     let mut scratch = vec![Complex::default(); fft.get_inplace_scratch_len()];
-    let mut power = vec![0.0; WINDOW_SIZE / 2 + 1];
+    let mut power = vec![0.0; window_size / 2 + 1];
     let mut prefix = vec![0.0; power.len() + 1];
     let mut windows = 0;
+    let mut sampled_windows = 0;
     let mut total_power = 0.0;
     let mut high_power = [0.0; 3];
     let mut cutoff_votes = [(0u64, 0.0_f64); CUTOFF_CANDIDATES.len()];
     let cutoffs = [16_000, 18_000, 20_000];
-    let bin = |hz| (hz as usize * WINDOW_SIZE).div_ceil(sample_rate as usize);
+    let bin = |hz| (hz as usize * window_size).div_ceil(sample_rate as usize);
 
     while !reader.fill_buf()?.is_empty() {
         reader.read_exact(&mut frame)?;
         frames_read += 1;
 
-        for (channel, bytes) in frame.as_chunks::<4>().0.iter().enumerate() {
-            let sample = f32::from_le_bytes(*bytes);
-            if sample == previous[channel] && (sample >= positive_full_scale || sample <= -1.0) {
+        for (channel, bytes) in frame.as_chunks::<8>().0.iter().enumerate() {
+            let sample = f64::from_le_bytes(*bytes);
+            if !sample.is_finite() {
+                io::copy(&mut reader, &mut io::sink())?;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PCM 包含非有限样本",
+                ));
+            }
+            if sample == previous[channel] && (sample == positive_full_scale || sample == -1.0) {
                 run_lengths[channel] = run_lengths[channel].saturating_add(1);
                 plateau_runs += u64::from(run_lengths[channel] == 3);
             } else {
@@ -55,18 +71,20 @@ pub fn analyze_pcm(
             }
             previous[channel] = sample;
 
-            if interval < WINDOW_SIZE {
-                window[channel][interval] = Complex::new(sample * hann[interval], 0.0);
+            if (offset..offset + window_size).contains(&interval) {
+                let index = interval - offset;
+                window[channel][index] = Complex::new(sample * hann[index], 0.0);
             }
         }
 
         interval += 1;
-        if interval == WINDOW_SIZE {
+        if interval == offset + window_size {
+            sampled_windows += 1;
             power.fill(0.0);
             for samples in &mut window {
                 fft.process_with_scratch(samples, &mut scratch);
                 for (sum, value) in power.iter_mut().zip(samples) {
-                    *sum += f64::from(value.re).powi(2) + f64::from(value.im).powi(2);
+                    *sum += value.norm_sqr();
                 }
             }
             // DC 与 Nyquist 在单边功率谱中各只出现一次。
@@ -104,6 +122,8 @@ pub fn analyze_pcm(
         }
         if interval == stride {
             interval = 0;
+            // Stagger the window so periodic material cannot always fall in gaps.
+            offset = (offset + 7919) % (stride - window_size + 1);
         }
     }
 
@@ -135,6 +155,8 @@ pub fn analyze_pcm(
         relative_energy_above_20k_db: relative(2),
         cutoff_risk_hz,
         analyzed_windows: windows,
+        sampled_windows,
+        sampled_fraction: (sampled_windows as f64 * window_size as f64) / frames_read as f64,
         full_scale_plateau_runs: plateau_runs,
     })
 }
@@ -172,7 +194,7 @@ mod tests {
                     .into_iter()
                     .cycle()
                     .take(RATE as usize / 4)
-                    .flat_map(move |sample| (sample.re * gain).to_le_bytes())
+                    .flat_map(move |sample| f64::from(sample.re * gain).to_le_bytes())
             })
             .collect();
         analyze_pcm(pcm.as_slice(), RATE, 1, 1.0).unwrap()
@@ -201,7 +223,7 @@ mod tests {
 
     #[test]
     fn waveform_counts_plateaus_per_channel_at_integer_full_scale() {
-        let rail = 32767.0_f32 / 32768.0;
+        let rail = 32767.0_f64 / 32768.0;
         let frames = [
             [rail, 0.995],
             [rail, 0.995],
@@ -215,7 +237,7 @@ mod tests {
         let pcm: Vec<_> = frames
             .into_iter()
             .flatten()
-            .flat_map(f32::to_le_bytes)
+            .flat_map(f64::to_le_bytes)
             .collect();
         let report = analyze_pcm(pcm.as_slice(), RATE, 2, rail).unwrap();
         assert_eq!(report.full_scale_plateau_runs, 2);

@@ -113,6 +113,8 @@ pub enum QualityStatus {
     Good,
     #[serde(rename = "数据不完整")]
     Incomplete,
+    #[serde(rename = "有效响度数据不足")]
+    InsufficientAudio,
     #[serde(rename = "波形削波迹象")]
     Clipped,
     #[serde(rename = "超交付真峰值阈值")]
@@ -121,7 +123,7 @@ pub enum QualityStatus {
     TruePeakRisk,
     #[serde(rename = "响度偏离目标")]
     LoudnessOffTarget,
-    #[serde(rename = "严重压缩")]
+    #[serde(rename = "极低宏观动态", alias = "严重压缩")]
     SeverelyCompressed,
     #[serde(rename = "低动态")]
     LowDynamic,
@@ -138,11 +140,12 @@ impl std::fmt::Display for QualityStatus {
         let status_str = match self {
             QualityStatus::Good => "质量良好",
             QualityStatus::Incomplete => "数据不完整",
+            QualityStatus::InsufficientAudio => "有效响度数据不足",
             QualityStatus::Clipped => "波形削波迹象",
             QualityStatus::PeakDeliveryExceeded => "超交付真峰值阈值",
             QualityStatus::TruePeakRisk => "真峰值风险",
             QualityStatus::LoudnessOffTarget => "响度偏离目标",
-            QualityStatus::SeverelyCompressed => "严重压缩",
+            QualityStatus::SeverelyCompressed => "极低宏观动态",
             QualityStatus::LowDynamic => "低动态",
             QualityStatus::LowBitrate => "低码率",
             QualityStatus::LowSampleRate => "低采样率",
@@ -155,7 +158,7 @@ impl std::fmt::Display for QualityStatus {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QualityAnalysis {
     #[serde(rename = "质量分")]
-    pub quality_score: i32,
+    pub quality_score: Option<i32>,
     #[serde(rename = "状态")]
     pub status: QualityStatus,
     #[serde(rename = "备注")]
@@ -199,7 +202,11 @@ impl QualityScorer {
         let peak_findings = self.peak_findings(&metrics);
         let status = self.determine_status(&metrics, &peak_findings);
         let notes = self.generate_notes(&metrics, &status, &peak_findings);
-        let quality_score = self.calculate_quality_score(&metrics, &status, &peak_findings);
+        let quality_score = (status != QualityStatus::Incomplete
+            && status != QualityStatus::InsufficientAudio
+            && (metrics.extraction_version != EXTRACTION_VERSION
+                || (metrics.integrated_loudness_lufs.is_some() && metrics.lra.is_some())))
+        .then(|| self.calculate_quality_score(&metrics, &peak_findings));
         let confidence = self.estimate_confidence(&metrics);
 
         QualityAnalysis {
@@ -251,8 +258,9 @@ impl QualityScorer {
     }
 
     fn determine_status(&self, metrics: &FileMetrics, peaks: &PeakFindings) -> QualityStatus {
-        if (metrics.extraction_version == EXTRACTION_VERSION && !metrics.extraction_complete())
-            || self.count_missing_critical_fields(metrics) >= 2
+        let extracted = metrics.extraction_version == EXTRACTION_VERSION;
+        if (extracted && !metrics.extraction_complete())
+            || (!extracted && self.count_missing_critical_fields(metrics) >= 2)
         {
             return QualityStatus::Incomplete;
         }
@@ -264,6 +272,9 @@ impl QualityScorer {
         }
         if peaks.peak_delivery_exceeded {
             return QualityStatus::PeakDeliveryExceeded;
+        }
+        if extracted && (metrics.integrated_loudness_lufs.is_none() || metrics.lra.is_none()) {
+            return QualityStatus::InsufficientAudio;
         }
 
         if let Some(i_lufs) = metrics.integrated_loudness_lufs {
@@ -332,6 +343,7 @@ impl QualityScorer {
             QualityStatus::Incomplete => {
                 notes.push("关键数据缺失，分析置信度较低。".to_string());
             }
+            QualityStatus::InsufficientAudio => {}
             QualityStatus::Clipped
             | QualityStatus::TruePeakRisk
             | QualityStatus::PeakDeliveryExceeded => {}
@@ -370,6 +382,11 @@ impl QualityScorer {
                 notes.push("关键技术指标在目标范围内。".to_string());
             }
         }
+        if metrics.extraction_complete()
+            && (metrics.integrated_loudness_lufs.is_none() || metrics.lra.is_none())
+        {
+            notes.push("响度或响度范围缺少足够的有效分析窗口，综合分留空。".to_string());
+        }
 
         if let Some(tp) = metrics.true_peak_dbtp {
             if peaks.peak_delivery_exceeded {
@@ -401,12 +418,7 @@ impl QualityScorer {
         notes.join(" | ")
     }
 
-    fn calculate_quality_score(
-        &self,
-        metrics: &FileMetrics,
-        status: &QualityStatus,
-        peaks: &PeakFindings,
-    ) -> i32 {
+    fn calculate_quality_score(&self, metrics: &FileMetrics, peaks: &PeakFindings) -> i32 {
         let mut total_score = (self.calculate_compliance_score(metrics)
             + self.calculate_dynamics_score(metrics)
             + self.calculate_integrity_score(metrics))
@@ -424,9 +436,6 @@ impl QualityScorer {
             total_score -= 3.0;
         }
 
-        if *status == QualityStatus::Incomplete {
-            total_score = total_score.min(45.0);
-        }
         if metrics.lra.is_some_and(|lra| lra < self.config.lra_low_max) {
             total_score = total_score.min(89.0);
         }
@@ -507,7 +516,7 @@ impl QualityScorer {
                     value,
                     elite_lra_min,
                     elite_lra_max,
-                    self.config.lra_low_max,
+                    self.config.lra_poor_max,
                     self.config.lra_acceptable_max,
                 )
             })
@@ -533,8 +542,10 @@ impl QualityScorer {
                     }
                 })
                 .unwrap_or(0.0)
-        } else {
+        } else if metrics.codec_name.as_deref().is_some_and(is_lossless) {
             1.0
+        } else {
+            0.5
         };
 
         ((loudness_score * 0.26 + tp_score * 0.20 + lra_score * 0.22 + bitrate_score * 0.12) / 0.80)
@@ -544,7 +555,7 @@ impl QualityScorer {
     fn elite_loudness_range(&self) -> (f64, f64) {
         match self.profile {
             ScoringProfile::Pop => (-10.5, -7.5),
-            ScoringProfile::Broadcast => (-24.0, -22.0),
+            ScoringProfile::Broadcast => (-24.0, -22.5),
             ScoringProfile::Archive => (-20.0, -12.0),
         }
     }
@@ -607,7 +618,7 @@ impl QualityScorer {
             } else if delta <= 6.0 {
                 self.map_to_score(delta, 3.0, 6.0, 12.0, 2.0)
             } else {
-                0.0
+                self.map_to_score(delta, 6.0, 7.0, 2.0, 0.0)
             }
         } else {
             0.0
@@ -698,7 +709,16 @@ impl QualityScorer {
     fn estimate_confidence(&self, metrics: &FileMetrics) -> f64 {
         let missing = self.count_missing_critical_fields(metrics) as f64;
         let mut confidence = 1.0 - missing * 0.18;
-        if !metrics.error_codes.is_empty() {
+        if metrics.extraction_version == EXTRACTION_VERSION {
+            confidence -= 0.10 * metrics.extraction_stages.incomplete_count() as f64;
+            if metrics
+                .spectrum
+                .as_ref()
+                .is_some_and(|spectrum| spectrum.analyzed_windows == 0)
+            {
+                confidence -= 0.05;
+            }
+        } else {
             confidence -= 0.08 * metrics.error_codes.len() as f64;
         }
         confidence.clamp(0.1, 1.0)
@@ -722,20 +742,25 @@ impl QualityScorer {
 
     fn is_lossy(&self, metrics: &FileMetrics) -> bool {
         if let Some(codec) = metrics.codec_name.as_deref() {
-            return matches!(
-                codec,
-                "mp3"
-                    | "aac"
-                    | "vorbis"
-                    | "opus"
-                    | "wmav1"
-                    | "wmav2"
-                    | "wmapro"
-                    | "wmavoice"
-                    | "mp2"
-                    | "ac3"
-                    | "eac3"
-            );
+            return codec.starts_with("adpcm_")
+                || matches!(
+                    codec,
+                    "mp3"
+                        | "aac"
+                        | "vorbis"
+                        | "opus"
+                        | "wmav1"
+                        | "wmav2"
+                        | "wmapro"
+                        | "wmavoice"
+                        | "mp2"
+                        | "ac3"
+                        | "eac3"
+                        | "aac_latm"
+                        | "speex"
+                        | "pcm_alaw"
+                        | "pcm_mulaw"
+                );
         }
         let extension = Path::new(&metrics.file_path)
             .extension()
@@ -747,6 +772,14 @@ impl QualityScorer {
             "mp3" | "aac" | "m4a" | "ogg" | "opus" | "wma"
         )
     }
+}
+
+fn is_lossless(codec: &str) -> bool {
+    (codec.starts_with("pcm_") && !matches!(codec, "pcm_alaw" | "pcm_mulaw" | "pcm_vidc"))
+        || matches!(
+            codec,
+            "flac" | "alac" | "ape" | "wavpack" | "wmalossless" | "tta" | "shorten"
+        )
 }
 
 #[cfg(test)]
@@ -831,7 +864,7 @@ mod tests {
         metrics.true_peak_dbtp = Some(-1.0);
         let at_limit = scorer.analyze_file(metrics.clone());
         assert_eq!(at_limit.status, QualityStatus::Good);
-        assert!(at_limit.quality_score >= 90);
+        assert!(at_limit.quality_score.unwrap() >= 90);
 
         metrics.true_peak_dbtp = Some(-0.9);
         let exceeded = scorer.analyze_file(metrics.clone());
@@ -852,6 +885,7 @@ mod tests {
             cutoff_risk_hz: None,
             analyzed_windows: 0,
             full_scale_plateau_runs: 1,
+            ..Default::default()
         });
         let clipped = scorer.analyze_file(metrics);
         assert_eq!(clipped.status, QualityStatus::Clipped);
@@ -908,6 +942,7 @@ mod tests {
             cutoff_risk_hz: Some(18_000),
             analyzed_windows: 10,
             full_scale_plateau_runs: 0,
+            ..Default::default()
         });
         let analysis = scorer.analyze_file(metrics);
         assert_eq!(analysis.quality_score, score);
@@ -944,7 +979,7 @@ mod tests {
         let scorer = QualityScorer::new();
         let metrics = create_test_metrics();
         let score = scorer.analyze_file(metrics.clone()).quality_score;
-        assert!((70..=99).contains(&score));
+        assert!((70..=99).contains(&score.unwrap()));
     }
 
     #[test]
@@ -958,7 +993,7 @@ mod tests {
         let score = scorer.analyze_file(metrics.clone()).quality_score;
         // With continuous scaling, score depends on elite_readiness.
         // TruePeakRisk caps raw at 92, then scaling compresses from 82.
-        assert!((80..=92).contains(&score));
+        assert!((80..=92).contains(&score.unwrap()));
     }
 
     #[test]
@@ -969,7 +1004,7 @@ mod tests {
         assert_eq!(status, QualityStatus::Good);
 
         let score = scorer.analyze_file(metrics.clone()).quality_score;
-        assert!(score >= 90);
+        assert!(score.unwrap() >= 90);
     }
 
     #[test]
@@ -979,7 +1014,7 @@ mod tests {
         let analysis = scorer.analyze_file(metrics);
 
         assert_eq!(analysis.metrics.file_path, "test.flac");
-        assert!(analysis.quality_score > 0);
+        assert!(analysis.quality_score.unwrap() > 0);
         assert_eq!(analysis.status, QualityStatus::Good);
         assert_eq!(analysis.profile, "pop");
         assert!(analysis.confidence > 0.8);
@@ -993,7 +1028,7 @@ mod tests {
 
         assert_eq!(analyses.len(), 2);
         for analysis in &analyses {
-            assert!(analysis.quality_score > 0);
+            assert!(analysis.quality_score.unwrap() > 0);
         }
     }
 
@@ -1005,8 +1040,8 @@ mod tests {
         low_ready.lra = Some(4.99);
         let low = scorer.analyze_file(low_ready);
         assert_eq!(low.status, QualityStatus::LowDynamic);
-        assert!(low.quality_score < 90);
+        assert!(low.quality_score.unwrap() < 90);
         let high = scorer.analyze_file(create_test_metrics());
-        assert!(high.quality_score - low.quality_score >= 3);
+        assert!(high.quality_score.unwrap() - low.quality_score.unwrap() >= 3);
     }
 }

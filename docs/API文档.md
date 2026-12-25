@@ -6,11 +6,11 @@
 
 `src/analyzer/metrics.rs` 中的核心结果结构，包含：
 
-- 基础字段：`filePath`、`fileSizeBytes`、`processingTimeMs`
+- 基础字段包括 `filePath`、`fileUri`、`fileSizeBytes`、`processingTimeMs`
 - ffmpeg 指标：`lra`、`integratedLoudnessLufs`、`truePeakDbtp`、`peakAmplitudeDb`、`overallRmsDb`、`rmsDbAbove16k/18k/20k`
 - ffprobe 指标：`sampleRateHz`、`bitrateKbps`、`channels`、`codecName`、`containerFormat`、`durationSeconds`
-- 缓存与审计字段包括 `cacheHit`、`contentSha256`、`errorCodes`、`extractionVersion`、`extractionStages`、`scanError`
-- `spectrum` 包括相对频带能量、断崖复核频率、分析窗口数及满幅平顶次数
+- 缓存与审计字段包括 `cacheHit`、`contentSha256`、`errorCodes`、`stageFailures`、`extractionVersion`、`extractionStages`、`scanError`
+- `spectrum` 包括相对频带能量、断崖复核频率、窗口采样覆盖率及满幅平顶次数
 
 ### QualityStatus
 
@@ -18,11 +18,12 @@
 
 - `Good`（质量良好）
 - `Incomplete`（数据不完整）
+- `InsufficientAudio`（有效响度数据不足）
 - `Clipped`（波形削波迹象）
 - `PeakDeliveryExceeded`（超交付真峰值阈值）
 - `TruePeakRisk`（真峰值风险）
 - `LoudnessOffTarget`（响度偏离目标）
-- `SeverelyCompressed`（严重压缩）
+- `SeverelyCompressed`（极低宏观动态）
 - `LowDynamic`（低动态）
 - `LowBitrate`（低码率）
 - `LowSampleRate`（低采样率）
@@ -32,7 +33,7 @@
 
 评分结果结构：
 
-- `质量分`
+- `质量分` 在有效评分时为整数，测量不足时留空
 - `状态`
 - `备注`
 - `profile`
@@ -62,14 +63,14 @@ pub struct ProcessingConfig {
 ### process_file
 
 ```rust
-pub fn process_file(path: &Path, config: &ProcessingConfig, metrics: &mut FileMetrics)
+pub fn process_file(file: &File, config: &ProcessingConfig, metrics: &mut FileMetrics)
 ```
 
 行为：
 
 - 先探测首个音轨，再运行一个 FFmpeg 滤镜图补齐缺少的指标
-- 保留同一内容与提取版本的已完成阶段
-- 汇总并输出 `errorCodes`（如 `E_TIMEOUT`, `E_PARSE_LRA`）
+- 从同一打开的文件探测和解码，可保留兼容缓存中的已完成阶段
+- 输出阶段状态及 `stageFailures`，并汇总 `errorCodes`
 
 ## 缓存 API
 
@@ -77,20 +78,20 @@ pub fn process_file(path: &Path, config: &ProcessingConfig, metrics: &mut FileMe
 
 ### AnalysisCache::load / save
 
-- 读取/写入 `.audio_quality_cache.json`
+- 读写 `.audio-quality/cache.json`，限制读取大小
 - 缓存版本不匹配时自动忽略旧缓存
 
 ### fingerprint_file
 
 ```rust
-pub fn fingerprint_file(path: &Path) -> Result<(FileFingerprint, Metadata)>
+pub fn fingerprint_file(file: &File, path: &Path, metadata: &Metadata) -> Result<FileFingerprint>
 ```
 
 生成 `mtime + size + SHA-256` 指纹。
 
 ### AnalysisCache::lookup / upsert
 
-- `lookup` 仅对完整提取标记 `cacheHit=true`，也可返回部分指标供重试
+- `lookup` 校验提取版本、可执行文件标识、阶段与字段，对完整结果标记 `cacheHit=true`
 - `upsert` 返回条目是否变化，供调用方决定是否写盘
 
 ## 报告 API
@@ -130,6 +131,6 @@ pub fn generate_sarif_report<P: AsRef<Path>>(&self, analyses: &[QualityAnalysis]
 文件：`src/analyzer/safe_io.rs`
 
 - `atomic_write(path, safe_mode, write)`
-- `atomic_write_string(path, content, safe_mode)`
+- `atomic_json(path, safe_mode, value)`
 
-安全模式下会拒绝符号链接路径并使用原子替换写入，防止链接覆盖风险。
+`ScanWorkspace` 管理工作区锁和批次发布。调用方通过 `.audio-quality/latest.json` 定位完整报告。

@@ -12,6 +12,7 @@ dependencies = [
  "csv",
  "indicatif",
  "lazy_static",
+ "libc",
  "rayon",
  "regex",
  "rustfft",
